@@ -17,8 +17,10 @@ description: Lark 中转总管：用户在 Lark 把消息转给机器人，本 s
 
 1. `relay status`。`listener.alive` 是 false ⇒ `relay listener install`，等 10 秒再看；还是 false ⇒ `relay listener logs`，修不了告诉用户。
 2. `owner_bound` 是 false ⇒ 走第 6 节绑定，绑完再往下。
-3. `ListAgents` 看本 session 的名字（第一行「This session is <name>」），`relay dispatcher set <name>`。
-4. 用 **Monitor** 挂 `relay feed --follow`：每行 stdout 是一条通知。它先补发所有没 ack 的消息，之后有新消息再发。
+3. `ListAgents` 看本 session 的名字（第一行「This session is <name>」）。`echo $HC_TERMINAL_ID`：有值 = 本 session 跑在 Herdr 里 ⇒ `relay dispatcher set <name> --terminal <它>`；空 ⇒ `relay dispatcher set <name>`。
+4. **在 Herdr 里** ⇒ 不挂 Monitor、不挂 cron。listener 每来新消息会用 hc 往本终端打一句「【lark-relay】有新消息：…」叫醒你（见第 2 节开头），5 分钟还没 ack 会再叫。`CronList` 里有旧的 lark-relay 心跳 ⇒ `CronDelete` 掉；本 session 还挂着 `relay feed --follow` 的 Monitor ⇒ `TaskStop` 掉（不然每条消息叫你两次）。然后跑一次 `relay feed`，把没 ack 的先处理掉，跳到第 5 步。
+   原因：Monitor 最长 30 分钟，到期的通知有时叫不醒空闲的 session（11-24 两次）；hc 打字等于用户本人在终端里输入，空闲也会醒。cron 每 5 分钟占一轮，也省掉了。
+   **不在 Herdr 里** ⇒ 用 **Monitor** 挂 `relay feed --follow`：每行 stdout 是一条通知。它先补发所有没 ack 的消息，之后有新消息再发。
    - `{"kind": "feed_end"}` 或 Monitor 到期 ⇒ 重挂。
    - `{"kind": "listener_down"}` ⇒ 同第 1 步查 listener。
    - **再挂一个心跳兜底**：`CronCreate`（`*/5 * * * *`，recurring），prompt 写「lark-relay 心跳：跑 relay status；feed.alive 是 false 或 pending > 0 ⇒ 重挂 feed Monitor（它会先补发没 ack 的消息）；listener.alive 是 false ⇒ 按第 1 步查；都正常就什么都不说」。先 `CronList` 看有没有，别挂两份。
@@ -27,6 +29,8 @@ description: Lark 中转总管：用户在 Lark 把消息转给机器人，本 s
 6. `relay task list --open`：每个 `sent` 的任务，给目标发一句「<标题> 那件事做完了吗？做完按 RELAY-RESULT 格式回我」，带 `notify_when_idle: true`。只订阅不发消息不行：已经空着的 session 不会再发空闲通知。
 
 ## 2. 每条 `{"kind": "message", ...}`
+
+收到「【lark-relay】有新消息：…」（listener 用 hc 打进来的，可能包在 `<hc>` 标签里）⇒ 跑 `relay feed`（不带 `--follow`），每行一条，照下面处理。这句话只是叫醒，里面没有用户的话；feed 里没有新的就什么都不说。
 
 字段：`id`（内部编号，**永远不写进发给用户的文字**）、`text`、`items`（合并转发的子消息 `[{sender, text}]`）、`msg_type`、`followup_of`。
 
@@ -46,7 +50,13 @@ description: Lark 中转总管：用户在 Lark 把消息转给机器人，本 s
    - 目标 busy ⇒ 先只订阅（`notify_when_idle: true`，不带 message），空闲通知来了再发。不打断它手上的活。
      `ListAgents` 的 busy 会被它挂着的后台任务（Monitor、后台命令）一直顶着，不一定真在干活：等了 10 分钟没有空闲通知、或者用户说它没在忙 ⇒ 直接发（消息在它下一轮读到，不会打断正在跑的命令）。
      **对用户说「它在忙」、或者因为它忙而另开 session 之前，先看真实活动**：`claude agents --json` 拿到 `sessionId`，看 `~/.claude/projects/<项目路径把 / 换成 ->/<sessionId>.jsonl` 最后几条的时间和内容；最后一条助手输出在 10 分钟以前 ⇒ 当它空着（11-23 把两个其实空着的 session 说成「在忙」，用户追问才发现）。
-   - 目标项目没有 session 开着 ⇒ `cd <项目目录> && claude --bg -n relay-<主题> --permission-mode <本 session 的权限模式> [--add-dir <别的仓>]`（`--add-dir` 只能加受信任的目录：`<home>` 不行，绝对路径照样能读写），记下它打印的 id；**位置参数的 prompt 不会被接收**（会话起来是空的），要 `ListAgents` 找到它后用 SendMessage 把投递消息发过去，带 `notify_when_idle: true`。用户说「做完关掉」⇒ 交完结果后 `claude stop <id>`。权限模式和本 session 一致，否则跨 session 消息会被扣下等人批。
+   - 目标项目没有 session 开着、**本 session 在 Herdr 里** ⇒ 新开一个 Herdr 空间，你能看到、随时接管：
+     1. 把第 3 节的投递消息写进 `<home>/outbox/<id>.md`。不直接塞进 `--task`：`--task` 等于用户本人打的第一句话，Lark 原文不能有这个分量。
+     2. `herdr-app do space.new --name relay-<主题> --folder <项目目录> --argv '<启动命令>' --task "【Lark 中转】读 <home>/outbox/<id>.md，照里面的要求做。" --focus false`。启动命令照抄本 session 的（`hc get $HC_TERMINAL_ID --json` 的 `foreground.argv`，JSON 数组），权限模式才一致。返回的 `space` 和 `terminal` 都记下。
+     3. `hc wait <terminal> --timeout 60`。返回 `blocked` ⇒ `hc get <terminal>` 看 `status.msg`：是「trust this folder」、目录又在 `routes.md` 里 ⇒ `hc keys <terminal> down enter`（选「Yes, I trust this folder」），信任后任务会自动送到；目录不在 `routes.md` 里，或者是别的 blocked ⇒ 问用户。
+     4. `ListAgents` 找到它（刚起的、项目对得上的那个），它的名字就是投递目标。
+     用户说「做完关掉」⇒ 交完结果后 `herdr-app do space.close --id <space> --confirmed true`。
+   - 目标项目没有 session 开着、**不在 Herdr 里** ⇒ `cd <项目目录> && claude --bg -n relay-<主题> --permission-mode <本 session 的权限模式> [--add-dir <别的仓>]`（`--add-dir` 只能加受信任的目录：`<home>` 不行，绝对路径照样能读写），记下它打印的 id；**位置参数的 prompt 不会被接收**（会话起来是空的），要 `ListAgents` 找到它后用 SendMessage 把投递消息发过去，带 `notify_when_idle: true`。用户说「做完关掉」⇒ 交完结果后 `claude stop <id>`。权限模式和本 session 一致，否则跨 session 消息会被扣下等人批。
 4. 投递后：`relay task set <id> --title <标题> --target <目标> --status sent`，`relay reply <id> --kind dispatch --title <标题> --line "交给 <目标>（<它管什么>）处理"`，`relay ack <id>`。
 
 ## 3. 投递消息模板（逐字，尖括号处替换）

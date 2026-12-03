@@ -290,6 +290,18 @@ def test_dispatcher_name():
     assert run("dispatcher", "get")[1][0]["name"] == "my-app-3e"
 
 
+def test_dispatcher_set_records_hc_terminal():
+    rc, out = run("dispatcher", "set", "aon-plugin-73", "--terminal", "t9")
+    assert rc == 0 and out[0]["terminal"] == "t9"
+    assert run("dispatcher", "get")[1][0] == {"ok": True, "name": "aon-plugin-73", "terminal": "t9"}
+
+
+def test_dispatcher_set_without_terminal_clears_it():
+    run("dispatcher", "set", "aon-plugin-73", "--terminal", "t9")
+    run("dispatcher", "set", "aon-plugin-73")                  # 总管换到 Herdr 外面：listener 退回 Monitor 那条路
+    assert run("dispatcher", "get")[1][0]["terminal"] is None
+
+
 def test_task_set_on_followup_redirects_to_root():
     store.append_message(msg("om_a"))
     store.set_task("R1", title="小王：401", status="queued")

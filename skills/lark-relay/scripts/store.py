@@ -6,7 +6,7 @@
   owner.json      机主：{"open_id", "chat_id"}；绑定中 {"pending": true} / {"pending_confirm", "chat_id"}
   listener.json   listener 心跳 {"heartbeat", "last_create_time"}
   consumer.json   feed --follow 的消费心跳（listener 据此判断总管在不在线）
-  dispatcher.json 总管 session 在 ListAgents 里的名字
+  dispatcher.json 总管 session：{"name": ListAgents 里的名字, "terminal": 它的 hc 终端或 null}
 
 目录 700，文件 600。
 """

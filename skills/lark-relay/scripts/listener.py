@@ -4,7 +4,10 @@
 - 非私聊、非真人（机器人自己、应用）→ 丢；没绑机主或不是机主 → 丢。都不回复，日志只记 message_id。
 - 绑定中（owner.json pending）：第一个发消息的人记成 pending_confirm，回一句让机主去终端确认。
 - 合并转发：拉子消息 + 发言人名字（通讯录权限没开就写「某人」）。
-- 总管不在线（feed --follow 的消费心跳过期）：引用原消息回一句「已存下」。
+- 叫醒总管：总管跑在 Herdr 里（dispatcher.json 有 hc 终端、终端还活着）⇒ 后台线程 hc send 一句固定的话叫它跑
+  relay feed（原文不进终端），一阵子只叫一次；叫过 5 分钟还有没 ack 的再叫。不在 Herdr 里 ⇒ 照旧靠 feed --follow。
+  起因：11-24 两次 Monitor 到期的通知叫不醒空闲的总管；hc send 等于替用户打字，空闲也会醒。
+- 总管不在线（Herdr 里它的终端没了；不在 Herdr 里则看 feed --follow 的消费心跳过期）：引用原消息回一句「已存下」。
 - 补齐：启动时、长连接重连后、之后每 5 分钟，拉私聊里「绑定时刻 / 24 小时前」较晚者之后的消息，按 message_id 去重。
   launchd 的进程在 Mac 睡眠时是挂起不是重启，SDK 自己重连不会补，所以不能只在启动时补。
 - 看门狗：心跳只在长连接真的连着时写；断开超过 5 分钟就退出，让 launchd 重启（重启也会补齐）。
@@ -13,6 +16,8 @@
 """
 import json
 import os
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -30,6 +35,10 @@ HEARTBEAT_S = 10
 BACKFILL_EVERY_S = 300
 BACKFILL_WINDOW_MS = 24 * 3600 * 1000
 DISCONNECT_EXIT_S = 300
+COALESCE_S = 1.0          # 补齐一次会存下好几条：攒一下，只叫一次
+REPING_S = 300            # 叫过 5 分钟还有没 ack 的：再叫（当时它可能卡在权限框上、正在压缩……）
+HC_TIMEOUT_S = 90         # hc send 会等用户在那个终端里没打完的草稿，最长 60 秒
+HC_EXIT = {9: "blocked", 3: "offline", 11: "offline"}   # hc 退出码：9 blocked，3 not_found，11 finished
 OFFLINE_TEXT = "已存下，总管不在线，回来后处理"
 BIND_TEXT = "收到绑定请求，请在终端运行 relay.py bind --confirm"
 
@@ -52,6 +61,83 @@ def _reply(api, message_id: str, text: str) -> None:
         api.reply_text(message_id, text)
     except lark_api.LarkError as e:
         log("reply_failed", message_id=message_id, code=e.code)
+
+
+# ---- hc 叫醒 ----
+
+def _hc() -> str:
+    """launchd 给的 PATH 里没有 ~/.local/bin。"""
+    return os.environ.get("LARK_RELAY_HC") or shutil.which("hc") or str(Path.home() / ".local" / "bin" / "hc")
+
+
+def _terminal():
+    return store.read_json(store.DISPATCHER, {}).get("terminal")
+
+
+def wake_text() -> str:
+    relay = Path(__file__).resolve().with_name("relay.py")
+    return f"【lark-relay】有新消息：跑 LARK_RELAY_HOME={store.home()} python3 {relay} feed，按 lark-relay skill 第 2 节处理。"
+
+
+def dispatcher_in_herdr() -> bool:
+    """总管登记了 hc 终端，而且那个终端还活着。"""
+    t = _terminal()
+    if not t:
+        return False
+    try:
+        r = subprocess.run([_hc(), "get", t, "--json"], capture_output=True, text=True, timeout=10)
+        return r.returncode == 0 and json.loads(r.stdout).get("state") == "live"
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False
+
+
+def wake() -> str:
+    """hc send 一句固定的话。woke / no_terminal / blocked（总管卡在权限框上）/ offline / failed。"""
+    t = _terminal()
+    if not t:
+        return "no_terminal"
+    try:
+        r = subprocess.run([_hc(), "send", t, wake_text()], capture_output=True, text=True, timeout=HC_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired):
+        return "failed"
+    return "woke" if r.returncode == 0 else HC_EXIT.get(r.returncode, "failed")
+
+
+_wake_lock = threading.Lock()
+_wake_wanted = threading.Event()
+_waker = None
+_last_ping = None
+
+
+def request_wake() -> None:
+    """不在长连接的回调里等 hc send：交给后台线程。"""
+    global _waker
+    with _wake_lock:
+        _wake_wanted.set()
+        if _waker is None:
+            _waker = threading.Thread(target=_wake_loop, daemon=True)
+            _waker.start()
+
+
+def _wake_loop() -> None:
+    global _waker, _last_ping
+    while True:
+        time.sleep(COALESCE_S)
+        _wake_wanted.clear()
+        _last_ping = time.time()
+        try:
+            result = wake()
+        except Exception as e:  # noqa: BLE001  —— 叫醒失败不能把 listener 带挂
+            result = type(e).__name__
+        log("wake", result=result)
+        with _wake_lock:                                  # 退出和 request_wake 拿同一把锁：不会漏掉刚来的请求
+            if not _wake_wanted.is_set():
+                _waker = None
+                return
+
+
+def reping_due(pending: int, last_ping, now: float) -> bool:
+    return pending > 0 and (last_ping is None or now - last_ping >= REPING_S)
 
 
 _backfill_lock = threading.Lock()
@@ -89,6 +175,9 @@ def handle(msg: dict, api) -> str:
     entry = store.append_message(msg)
     if entry is None:
         return _outcome(msg, "duplicate")
+    if dispatcher_in_herdr():
+        request_wake()
+        return _outcome(msg, "stored")
     age = store.age(store.CONSUMER)
     if age is None or age > STALE_S:
         _reply(api, msg["message_id"], OFFLINE_TEXT)
@@ -145,6 +234,8 @@ def _supervise(api, is_connected) -> None:
             elif action == "exit":
                 log("watchdog_exit")
                 os._exit(1)
+            if _terminal() and reping_due(len(store.pending()), _last_ping, time.time()):
+                request_wake()
             if time.time() - last_backfill >= BACKFILL_EVERY_S:
                 last_backfill = time.time()
                 backfill(api)

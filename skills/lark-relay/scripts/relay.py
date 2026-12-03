@@ -8,7 +8,7 @@
   link <R> <根>                   用户没点回复、直接发新消息回答时，把这条认作那件事的追问
   reply <R> --kind K --title T --line L...   引用那条消息回复机主
   task set|get|list               R → 目标 session / 状态
-  dispatcher set|get              总管 session 的名字
+  dispatcher set|get              总管 session 的名字；--terminal = 它的 hc 终端（在 Herdr 里时，listener 用 hc send 叫醒它）
   listener install|uninstall|logs launchd 常驻
 """
 import argparse
@@ -252,8 +252,9 @@ def cmd_link(a) -> None:
 
 def cmd_dispatcher(a) -> None:
     if a.op == "set":
-        store.write_json(store.DISPATCHER, {"name": a.name})
-    out({"ok": True, "name": store.read_json(store.DISPATCHER, {}).get("name")})
+        store.write_json(store.DISPATCHER, {"name": a.name, "terminal": a.terminal or None})   # 不带 = 清掉：退回 Monitor
+    d = store.read_json(store.DISPATCHER, {})
+    out({"ok": True, "name": d.get("name"), "terminal": d.get("terminal")})
 
 
 def _plist_path() -> Path:
@@ -349,7 +350,9 @@ def main(argv=None) -> int:
     tl.add_argument("--open", action="store_true")
     d = sub.add_parser("dispatcher")
     dsub = d.add_subparsers(dest="op", required=True)
-    dsub.add_parser("set").add_argument("name")
+    ds = dsub.add_parser("set")
+    ds.add_argument("name")
+    ds.add_argument("--terminal", help="总管的 hc 终端（$HC_TERMINAL_ID）；不带就清掉")
     dsub.add_parser("get")
     li = sub.add_parser("listener")
     li.add_argument("op", choices=("install", "uninstall", "logs"))
