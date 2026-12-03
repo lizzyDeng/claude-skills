@@ -396,3 +396,24 @@ def test_task_list_open_skips_reply_only_records(fake_http):
     assert rc == 0
     rc, out = run("task", "list", "--open")
     assert rc == 0 and list(out[0]["tasks"]) == ["R1"]
+
+
+def test_second_home_gets_its_own_launchd_label(tmp_path):
+    # 个人项目要另一个机器人：LARK_RELAY_HOME=~/.config/lark-relay-kiln 装 listener，不能把默认那个 bootout 掉
+    h = tmp_path / "lark-relay-kiln"
+    (h / "venv" / "bin").mkdir(parents=True)
+    (h / "venv" / "bin" / "python").write_text("")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake = bindir / "launchctl"
+    fake.write_text('#!/bin/sh\necho "$*" >> "$FAKE_LAUNCHCTL_LOG"\n[ "$1" = print ] && exit 113\nexit 0\n')
+    fake.chmod(0o755)
+    log = tmp_path / "lc.log"
+    env = {"PATH": f"{bindir}:{os.environ['PATH']}", "HOME": str(tmp_path / "fakehome"),
+           "FAKE_LAUNCHCTL_LOG": str(log), "LARK_RELAY_HOME": str(h)}
+    rc, out = run("listener", "install", env=env)
+    assert rc == 0, out
+    agents = tmp_path / "fakehome" / "Library" / "LaunchAgents"
+    assert [p.name for p in agents.iterdir()] == ["com.lark-relay-kiln.listener.plist"]
+    assert "com.lark-relay.listener" not in log.read_text().replace("com.lark-relay-kiln.listener", "")
+    assert f"<string>{h}</string>" in (agents / "com.lark-relay-kiln.listener.plist").read_text()

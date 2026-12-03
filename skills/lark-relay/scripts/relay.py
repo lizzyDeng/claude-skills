@@ -42,6 +42,12 @@ INTERNAL_ID = re.compile(r"(?<![A-Za-z0-9])R\d+(?![A-Za-z0-9])")
 LABEL = "com.lark-relay.listener"
 
 
+def label() -> str:
+    """第二个机器人（home 叫 lark-relay-<名字>，例如个人项目那个）用自己的 launchd 名字，装它不会顶掉默认那个。"""
+    name = store.home().name
+    return f"com.{name}.listener" if name.startswith("lark-relay-") else LABEL
+
+
 class Fail(Exception):
     pass
 
@@ -251,15 +257,15 @@ def cmd_dispatcher(a) -> None:
 
 
 def _plist_path() -> Path:
-    return Path.home() / "Library" / "LaunchAgents" / f"{LABEL}.plist"
+    return Path.home() / "Library" / "LaunchAgents" / f"{label()}.plist"
 
 
 def _bootout_and_wait(uid: int, timeout_s: float = 15.0) -> None:
     """bootout 是异步的：旧服务没拆完就 bootstrap 会报 5（Input/output error）。等 print 找不到它再返回。"""
-    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{LABEL}"], capture_output=True)
+    subprocess.run(["launchctl", "bootout", f"gui/{uid}/{label()}"], capture_output=True)
     deadline = time.time() + timeout_s
     while time.time() < deadline:
-        if subprocess.run(["launchctl", "print", f"gui/{uid}/{LABEL}"], capture_output=True).returncode != 0:
+        if subprocess.run(["launchctl", "print", f"gui/{uid}/{label()}"], capture_output=True).returncode != 0:
             return
         time.sleep(0.2)
 
@@ -277,7 +283,7 @@ def cmd_listener(a) -> None:
         plist = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-  <key>Label</key><string>{LABEL}</string>
+  <key>Label</key><string>{label()}</string>
   <key>ProgramArguments</key><array><string>{py}</string><string>-I</string><string>{script}</string></array>
   <key>EnvironmentVariables</key><dict><key>LARK_RELAY_HOME</key><string>{h}</string></dict>
   <key>RunAtLoad</key><true/>
