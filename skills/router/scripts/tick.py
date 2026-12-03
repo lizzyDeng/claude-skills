@@ -813,7 +813,7 @@ class Run:
             return
         if st["checks"] != "success":
             return
-        hits = github.leak_hits(github.pr_text(self.ctx, repo, pr), guard)
+        hits = github.leak_hits(github.pr_text(self.ctx, repo, pr, root=self.root, head=st["head"]), guard)
         if hits:
             return self._once(t, "leak_reported", st["head"], tid, "stuck",
                               f"{tid} PR #{pr} 含用户 uid 或原话（{len(hits)} 处），不合；要改掉并重写这条分支的历史")
