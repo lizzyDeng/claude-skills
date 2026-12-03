@@ -279,10 +279,45 @@ def pr_status(ctx, repo, pr) -> dict:
             "head": d.get("headRefOid"), "base": d.get("baseRefName"), "mergeable": d.get("mergeable")}
 
 
-def pr_text(ctx, repo, pr) -> str:
-    """PR 标题 + 正文 + diff：合并前再过一遍防泄漏闸。"""
-    d = json.loads(_gh(ctx, ["pr", "view", str(pr), "-R", repo, "--json", "title,body"]) or "{}")
-    return "\n".join([d.get("title") or "", d.get("body") or "", _gh(ctx, ["pr", "diff", str(pr), "-R", repo])])
+DIFF_TOO_LARGE = ("too_large", "HTTP 406", "exceeded the maximum number of lines")
+
+
+def pr_text(ctx, repo, pr, root=None, head=None) -> str:
+    """PR 标题 + 正文 + diff：合并前再过一遍防泄漏闸。
+    head：合并要钉的提交（pr_status 读到的）。PR 现在的 head 不是它 ⇒ 抛 GhError：扫的和合的必须是同一个提交。
+    GitHub 对超过 20000 行的 diff 回 HTTP 406（too_large）：有 root（项目主仓）就在本地 fetch PR head 和 base，
+    算同一份三点 diff（origin/<base>...<head>）；没有 root 或任何一步失败都抛 GhError（fail-closed，不合）。"""
+    d = json.loads(_gh(ctx, ["pr", "view", str(pr), "-R", repo, "--json", "title,body,headRefOid,baseRefName"]) or "{}")
+    if head and d.get("headRefOid") and d["headRefOid"] != head:
+        raise GhError(f"PR #{pr} 的 head 变了（{head[:9]} → {d['headRefOid'][:9]}）：这一轮不扫、不合")
+    try:
+        diff = _gh(ctx, ["pr", "diff", str(pr), "-R", repo])
+    except GhError as e:
+        if not any(m in str(e) for m in DIFF_TOO_LARGE):
+            raise
+        diff = _local_pr_diff(ctx, root, pr, head or d.get("headRefOid"), d.get("baseRefName"), e)
+    return "\n".join([d.get("title") or "", d.get("body") or "", diff])
+
+
+def _local_pr_diff(ctx, root, pr, head, base, cause) -> str:
+    """GitHub 给不出 diff 时在本地算：fetch base 和 PR head（refs/pull/<n>/head），核对 fetch 到的 head 就是要合的那个，
+    再 git diff origin/<base>...<head>（与 GitHub PR diff 同为三点 diff）。任何一步不对都抛 GhError。"""
+    if not (root and head and base):
+        raise GhError(f"PR #{pr} 的 diff 超过 GitHub 上限，又没有本地仓库可算：{str(cause)[:200]}")
+    git = ["git", "-C", str(root)]
+    ref = f"refs/router/pr/{pr}"
+    r = ctx.run([*git, "fetch", "--quiet", "origin", f"+refs/heads/{base}:refs/remotes/origin/{base}",
+                 f"+refs/pull/{pr}/head:{ref}"], timeout=GH_S)
+    if r.returncode != 0:
+        raise GhError(f"PR #{pr} 本地 fetch 失败：{(r.stderr or r.stdout).strip()[:200]}")
+    r = ctx.run([*git, "rev-parse", ref])
+    got = (r.stdout or "").strip()
+    if r.returncode != 0 or got != head:
+        raise GhError(f"PR #{pr} 本地 fetch 到的 head（{got[:9] or '?'}）不是要合的 {head[:9]}：不扫、不合")
+    r = ctx.run([*git, "diff", f"origin/{base}...{head}"], timeout=GH_S)
+    if r.returncode != 0:
+        raise GhError(f"PR #{pr} 本地 diff 失败：{(r.stderr or r.stdout).strip()[:200]}")
+    return r.stdout
 
 
 PROTECTED_BASES = {"main", "master"}
