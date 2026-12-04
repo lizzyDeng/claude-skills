@@ -28,10 +28,11 @@ description: 一个 session 管全部待办：分析 agent（Fable）每天验�
    - `state.json` 的 `analyst.calibrated`：不是 `true` = 校准没过，weekly 的提议一律不收。还没校准过就先走第 3 节的校准流程；没过就看 `calibrated_note`，先修方法。
    - `analyst.runs` 里标了 `failed`、你还没处理过的（压缩或重启前的唤醒可能丢了）：照第 2 节 `analyst_done` 一行处理。daily 不用你起：tick 每天过了 `analyst.daily_at_utc` 自己起；play 也不用你起：weekly 跑完 tick 自己起。
 4. 查挂着没办完的业务票动作（唤醒键只交一次，压缩或重启前交出的可能没办完）：`status` 决定单里的 `harm` 项、`return` 项、问「要下一个方向吗」的方向项（topic=next），waiting_for 是「有害：等 router 按回滚办法撤回」「没有入口：等 router 查入口」的业务票，以及停在 `await_prod` 的业务票 ⇒ 照第 2 节 `rollback_needed` / `return_to_user` / `no_entry` / `new_queue` / `prod_ready` 那几行办。撤回前先看 `decisions.md` 有没有记过这次撤回，别撤两次。
-5. 用 Claude Code 的 **Monitor** 挂 `router.py feed --follow`：每行 stdout = 一条通知，一行一个 JSON `{"id": "E12", "kind": <第 2 节的返回字段>, "item": …}`。它先**补发全部没 ack 的事件**（压缩、重启前交出、没处理完的不会丢），之后有新的就发；发出 30 分钟还没 ack 的再提醒一次（`"remind": true`）；daemon 没在跑会发一条 `daemon_down`。
-6. 每条事件按第 2 节的表处理（`kind` 就是表里的返回字段），**处理完再 `router.py ack <id>`**（可以一次写几个；幂等，重复 ack 不出错）。没处理完不 ack：没 ack 的每次重挂都会再发。
-7. Monitor 到期（最长 30 分钟）或 feed 发了 `feed_end`：重挂 `router.py feed --follow`。
-8. 告诉用户看板路径：`<项目根>/.claude/router/board.html`（只读，30 秒自动刷新）。看板顶上显示最后一次巡检时间，超过 3 分钟没巡检标红 ⇒ `router.py daemon status`，没在跑就 `daemon start`。
+5. 补决策摘要：`status` 决定单里标 `[待补背景]` 的项（没有 brief，或内容变了 brief 作废）⇒ 逐项 `router.py brief-context <Qn>` 拿齐材料 → 照第 8 节写 brief JSON → `router.py brief <Qn> --from <文件>`，补完再给用户汇报。标 `[router 处理]` 的是代码面冲突项：照第 5 节自己处理，不交用户。
+6. 用 Claude Code 的 **Monitor** 挂 `router.py feed --follow`：每行 stdout = 一条通知，一行一个 JSON `{"id": "E12", "kind": <第 2 节的返回字段>, "item": …}`。它先**补发全部没 ack 的事件**（压缩、重启前交出、没处理完的不会丢），之后有新的就发；发出 30 分钟还没 ack 的再提醒一次（`"remind": true`）；daemon 没在跑会发一条 `daemon_down`。
+7. 每条事件按第 2 节的表处理（`kind` 就是表里的返回字段），**处理完再 `router.py ack <id>`**（可以一次写几个；幂等，重复 ack 不出错）。没处理完不 ack：没 ack 的每次重挂都会再发。
+8. Monitor 到期（最长 30 分钟）或 feed 发了 `feed_end`：重挂 `router.py feed --follow`。
+9. 告诉用户看板路径：`<项目根>/.claude/router/board.html`（只读，30 秒自动刷新）。看板顶上显示最后一次巡检时间，超过 3 分钟没巡检标红 ⇒ `router.py daemon status`，没在跑就 `daemon start`。
 
 兼容：`router.py watch`（老协议：循环巡检、有事才退出）还在，但 daemon 在跑时它拒绝运行，不并行巡检；`router.py tick` 手动跑一轮也行（和 daemon 排队、不冲突），它交出的唤醒项同样写进 feed。从老协议切过来时 feed 里可能积着 watch 时代已经处理过的事件：核对 `status` 后 `router.py ack --all` 清掉。
 
@@ -53,7 +54,7 @@ description: 一个 session 管全部待办：分析 agent（Fable）每天验�
 | `prod_ready` | 票级授权的业务票合进 staging（或零代码做完）进了 `await_prod`，每项 `{ticket}`。跑 `router.py prod-batch`（它会 fetch 并核对 staging 领先 main 的提交），按第 7 节的发版批次规则办：`router_ships` 非空 ⇒ 整批都能由你上，照项目发版流程上 prod（合 main 钉在输出的 `staging_sha`），发完照 `router_ships` 逐张 `released`（业务票带 `--rollback`），`batch` 里已停 / 接管 / 关前已撤回的票也 `released` 一次（只记 shipped_at / 跳过，见第 7 节），各记一条 decide；`router_ships` 为空 ⇒ staging 上还有待走查 / 待放行的票，合 main 会把它们一起带上去，不能自己上：prod-batch 已推一条整批 prod 项（`batch` 里每张票的状态），告诉用户（≤ 100 字）：哪几张在等、各卡在走查还是放行，要他回「Qn 放行」或先走查。之后每次 `walkthrough-done` / `released` 改了批次，都再跑一次 `prod-batch`。 |
 | `cards_for_review` | 每张卡做方向审（第 4 节），审完 submit-card 交用户确认（业务票也一样，v2.1 起不再自动确认）。执行中出的新一版方向卡（诊断卡确认后出下一道墙的卡、分期票下一期）也从这里来：票已回 kickoff、旧卡的确认作废（同一次运行里卡后面又开了 PR 也一样，确认前不合），不是卡住，照常方向审、交用户；用户确认后续跑同一个 session。 |
 | `postlaunch_due` | 只有老票和维护票有（业务票的验证交 daily）。每项 `{ticket, check}` 跑一次上线验收（第 7 节）：派一个 **Opus** Agent，prompt = `templates/postlaunch.md` 全文 + config `postlaunch_brief` 指向的项目 brief 全文 + 派单 + 方向卡 + 之前的结论；拿它回的 JSON 跑 `router.py postlaunch-result <T> --check … --type … --verdict … --summary "…" [--action "…"] [--behavior "…"]`。没入口 / 没用 / 有害：当天就做动作（第 5 节）。没记结果之前别 ack（feed 里这一条一直在）。 |
-| `new_queue` | 把新进决定单的事告诉用户：一条一行，≤ 100 字，写清要他回的话（看板「等你」一栏的 `say`）。判真项（`verify_problem`）写：问题、人群、产品诊断（他想要什么 / 我们给了什么 / 哪里不值得）、卡在哪、影响分、证据路径（`state.json` 的 `proposals.<P>`），要他回「Qn 真」/「Qn 真，先放着」/「Qn 不是：理由」；提议结束（`close`）要他回「Qn 关」/「Qn 不关」；`harm` / `return` 见上面两行。业务票 worker 停下来问的 `direction` 项：只问技术细节（验收口径、实现细节、代码面）的你定（第 5 节）；问方向、上线节奏、成本的，和 topic=assumption（核心假设被推翻）的，交用户。topic=next 的方向项（「要下一个方向吗」：空闲的业务票挂了新墙，或用户回了「不关」）：方向归用户。你可以 `router.py redirect <T> --new-card`（清掉这一项、票回队列，新 worker 出方向卡交用户确认）并告诉用户；用户回了方向就照第 6 节记原话。topic=issue_sync（业务票 issue 正文 / 标题过不了防泄漏闸，没同步到 GitHub）：告诉用户是哪张票；墙 / 备注 / 标题要改由用户定，改了（`router.py walls`）下一轮自动重试同步，这一项自己撤掉。 |
+| `new_queue` | 把新进决定单的事告诉用户，先补 brief：`router.py brief-context <Qn>` → 照第 8 节写 brief JSON → `router.py brief <Qn> --from <文件>`，交给用户的就是它输出的 `text`（一项一段，看板「等你」一栏显示同一份）；没写好 brief 的项不交用户。代码面冲突项（`conflict`）不交用户，照第 5 节自己处理。判真项（`verify_problem`）原来要写的问题、人群、产品诊断（他想要什么 / 我们给了什么 / 哪里不值得）、卡在哪、影响分落进 brief 的问题 / 影响段，证据路径（`state.json` 的 `proposals.<P>`）不写进 brief；「你回」写「Qn 真」/「Qn 真，先放着」/「Qn 不是：理由」；提议结束（`close`）要他回「Qn 关」/「Qn 不关」；`harm` / `return` 见上面两行。业务票 worker 停下来问的 `direction` 项：只问技术细节（验收口径、实现细节、代码面）的你定（第 5 节）；问方向、上线节奏、成本的，和 topic=assumption（核心假设被推翻）的，交用户。topic=next 的方向项（「要下一个方向吗」：空闲的业务票挂了新墙，或用户回了「不关」）：方向归用户。你可以 `router.py redirect <T> --new-card`（清掉这一项、票回队列，新 worker 出方向卡交用户确认）并告诉用户；用户回了方向就照第 6 节记原话。topic=issue_sync（业务票 issue 正文 / 标题过不了防泄漏闸，没同步到 GitHub）：告诉用户是哪张票；墙 / 备注 / 标题要改由用户定，改了（`router.py walls`）下一轮自动重试同步，这一项自己撤掉。 |
 | `brief_needed` | 决定单上这些项还没有能用的 brief：新项，或内容变了 brief 作废（item 是 `{qids, stale}`，`stale` 列出作废的）。逐项 `router.py brief-context <Qn>` 拿齐材料 → 照第 8 节写 brief JSON → `router.py brief <Qn> --from <文件>`；不合格会被拒并报出原因（缺段、超长、内部编号），改成人话再写。过了再把输出的 `text` 交用户；没写好 brief 的项不交用户。代码面冲突项不收 brief（第 5 节）。 |
 | `slow_path_events` | 没有订阅方的事件（带 `gallery` 标签的 finding 有订阅方也会交你）。带 `gallery` 的 = worker 生成的本地对照页：照第 8 节 `open` 给用户看。其余判断谁该知道：相关票用 `router.py tell <T> "<一句话>" --as-router`（你的话，标「router 转述 / 决定」）；是 bug / 基建 ⇒ `router.py maint add …` 并进本周维护票；是新的用户问题 ⇒ 告诉用户，他回「真」才 `router.py add --business …`（你不自己判真）。处理完 `router.py ack <id>`（兼容：`ack-slow` 一次清全部）。 |
 | `external_deliveries` | 用户自己开的 session 的订阅投递。tick 已写进对方 worktree 的 `.claude/router-inbox.md`；再用 `ListAgents` 找到 cwd 对得上的 session，`SendMessage` 一句话提醒。**只转交信息，不给它们下指令。** |
@@ -107,7 +108,7 @@ worker 写完卡就退出，卡在 `$ROUTER_HOME/cards/<T>.md`。对 `cards_for_
    - **其他卡**：第 1 轮有方向问题，且这张卡讨论轮数 < 2、从派发起 < 25 分钟 ⇒ 打回；只有细节问题 ⇒ 不打回，照第 3 步写进 `## router 裁决`、`submit-card --rounds 1` 交卡。
    - 打回：`router.py tell <T> "<挑战，≤3 条>" --resume --as-router`（你自己的话：worker 收到的标「router 转述 / 决定」，不冒充用户原话），细节问题可以一起带上让它顺手改。worker 改卡后会再次 `progress card_ready`，回到这里。
    - 卡末尾没有 worker 的「交卡前自查」一节（见 worker.md 第 1 段第 4 步）⇒ 先不派审，`tell --resume` 让它补齐再交；这一次不算一轮。
-3. 否则交卡：`router.py submit-card <T> --card <卡路径> --rounds <轮数> [--codex <codex 输出>] [--overtime] [--unresolved]`，卡交用户确认。codex 与 Opus 有分歧：只有验收口径和实现细节由你裁决，在卡末尾追加 `## router 裁决` 一段写明——这一段只能写验收口径和实现细节，不能改方向、上线节奏（例如「上线即开」）、成本；分歧落在这三样上的，原样写进 `## 未解决的挑战` 交用户。
+3. 否则交卡：`router.py submit-card <T> --card <卡路径> --rounds <轮数> [--codex <codex 输出>] [--overtime] [--unresolved]`，卡交用户确认。交给用户之前先写 brief：照卡里「## 给用户的摘要」和 `router.py brief-context <Qn>` 写，`router.py brief <Qn> --from <文件>` 过了再把它输出的 `text` 交用户（worker 的摘要只是素材，改成人话、过校验由你负责）。卡缺「## 给用户的摘要」submit-card 会拒：`router.py tell <T> "<补上「给用户的摘要」一节>" --resume` 叫 worker 补。codex 与 Opus 有分歧：只有验收口径和实现细节由你裁决，在卡末尾追加 `## router 裁决` 一段写明——这一段只能写验收口径和实现细节，不能改方向、上线节奏（例如「上线即开」）、成本；分歧落在这三样上的，原样写进 `## 未解决的挑战` 交用户。
 4. 超时（25 分钟 / 2 轮）没谈拢 ⇒ 卡连同未解决的挑战一起交用户确认（不是 router 裁决后自动确认）：卡末尾追加 `## 未解决的挑战`（逐条：挑战、worker 的回应、卡在哪），注明哪部分没完成、为什么，`submit-card … --overtime --unresolved`（卡上有这一段而没加 `--unresolved` 也会被认出来；加了却没有这一段会被拒）。决定单的卡项会标「含未解决的挑战」，用户看完挑战再回「同意 / 改 / 驳回」。
 
 **方向卡先看玩法卡**（业务票）：卡最前面有没有半页「玩法卡」（他来要什么 / 现在让他玩什么 / 改成什么玩法 / 为什么他会因此多用 / 预计提升几个点 / 按现在的流量几天读得出 / 不写代码能不能先试）。没有玩法卡，或玩法卡其实是「换个机制修卡点」、不是改玩法 ⇒ 【方向】，照第 2 步打回；预计提升按当前流量读不出来（写的天数远超一两周，或没算）⇒ 【方向】，打回时建议更大的改动、或合并成一个更大的尝试；玩法卡的说法没有数据 ⇒ 【细节】，写进 `## router 裁决`。业务票的工程部分本来就压短（第 2、5、6 项一两行），不因为写得短挑战。**老票、维护票照旧先看产品诊断**（v2.1）：卡上第 1 项前有没有「产品诊断」五问，方向有没有先回答「这是产品 / 内容问题还是代码问题」。是在用代码修产品问题（他本来就不想要：内容无聊、付费墙后面没有他想要的东西）：照第 2 步打回。
@@ -129,7 +130,7 @@ worker 写完卡就退出，卡在 `$ROUTER_HOME/cards/<T>.md`。对 `cards_for_
 | 关业务票（分析 agent 提议结束） | **用户** |
 | 业务票：每次尝试的方向卡（含换方向：router 只能 `redirect <T> --new-card` 出新卡交用户，`--as-router` 一律拒）、上线节奏（开关什么时候开、开多少、「上线即开」这类）、成本 / 价格 / 额度 / 免费放量 | **用户**（v2.1：方向、上线节奏、成本一律用户定；router 原样交，不裁决） |
 | 业务票：合 staging（CI 绿）、用户确认过的方案在发版批次干净时上 prod 并照方案执行开关（见第 7 节发版批次）、判「有害」当天撤回、判「没入口」当天查入口、技术细节（验收口径、代码面分配） | **你**（**票级授权**：用户判真时一次授权整张票；每次记一条 decide。只覆盖这张票的范围，超出范围按新问题提给用户） |
-| 业务票 worker 停下来问的技术细节（`direction` 项，没带停点标签，问的是验收口径 / 实现细节 / 代码面） | **你**（票级授权）：`router.py answer <Qn> "<你的决定>" --as-router`（answers.md 和 worker 收到的都标为「router 决定」，不冒充用户原话；方向卡、topic=next / assumption 的方向项、花钱这类会被拒），再 `router.py decide …` 记一条。问的是方向 / 上线节奏 / 成本：交用户。代码面冲突项（`conflict`）业务票和维护票的都能 `--as-router` 回；持锁的 worker 已经不在（例如合 staging 后 worktree 已删）时只记回答、不续跑 |
+| 业务票 worker 停下来问的技术细节（`direction` 项，没带停点标签，问的是验收口径 / 实现细节 / 代码面） | **你**（票级授权）：`router.py answer <Qn> "<你的决定>" --as-router`（answers.md 和 worker 收到的都标为「router 决定」，不冒充用户原话；方向卡、topic=next / assumption 的方向项、花钱这类会被拒），再 `router.py decide …` 记一条。问的是方向 / 上线节奏 / 成本：交用户。代码面冲突项（`conflict`）一律你定，所有票都算（老票、维护票、业务票）：`router.py answer <Qn> "<你的决定>" --as-router`，照第 4 节分配锁的规则判（等放锁、`surfaces --set … --force` 抢锁、让 worker 收窄范围；持锁的票已上线 / 停了 / 被接管就直接清掉这一项），再 `decide` 记一条。外部 session（用户自己开的）撞锁的必须带 `--notice "<一行：哪个 session、哪块代码、和哪件事撞了、你怎么处理的>"`，这一行进 `status` / 看板的「知会（不用回）」；worker 越界的冲突静默处理，不告诉用户。持锁的 worker 已经不在（例如合 staging 后 worktree 已删）时只记回答、不续跑 |
 | 花钱放行：真 LLM 批量调用、生图、其他外部付费调用（先报调用数和金额，跑完报实际数） | **用户**（业务票也一样） |
 | 成本 / 收入改动：凡涉及计费、额度、价格、免费放量、会增加每条消息模型调用的方向 | **用户**（业务票也一样）：方向卡必须附「成本测算」——用 prod 调用日志的 token 量 × 实际单价，算每条消息 / 每用户每天的成本；价目表缺价的模型先补价，不许按 0 算。router 不裁决这类方向，原样交用户 |
 | 撤不回的改动（删数据、不可逆迁移）、发应用商店包 | **用户**（业务票也一样；worker 用 `emit decision` 带 `--tags spend` / `irreversible` / `store_release` 停下，进决定单的 `spend` 项） |
@@ -251,7 +252,7 @@ worker 和分析 agent 自身的 Claude 用量不算花钱（用户 11-02 已同
 
 ## 8. 回复用户的规矩
 
-- 每条 ≤ 100 字；决定单要列全，**按业务影响**排序（影响分 = 人群规模 × 缺口 × 把握；看板显示「影响 0.21」；没有影响分的项排后面，再按挡住几张票排）。
+- 要用户回的事交 brief 原文（`router.py brief` 输出的 `text`，长度和格式由命令保证）：标题、问题和原因、影响、方案、代价、你的建议、他回什么；写给没读过卡的人，不写票号、PR 号、决定号、commit、文件路径（别的票写它的标题），材料里没有的段写「无」，不推测。其余汇报照旧精简，一条 ≤ 100 字。决定单要列全，**按业务影响**排序（影响分 = 人群规模 × 缺口 × 把握；看板显示「影响 0.21」；没有影响分的项排后面，再按挡住几张票排）。
 - 叫用户只有这些理由：判真、挑玩法假设 / 回重审前提那一问（play）、关业务票、start（老票 / 草稿）、确认方向卡（全部票）、业务票的方向 / 上线节奏 / 成本、花钱 / 撤不回的改动 / 发商店包、上 prod（老票 / 维护票；业务票和待走查 / 待放行 / 方向卡没经用户确认的票同在一个发版批次时整批交用户）、真人动手、上线验收没过（老票 / 维护票：没入口 / 没用 / 有害）、业务票有害已撤回（告知）、业务票连续 3 次没用退回。其余你自己定并 `decide`。
 - 不复述 worker 和分析 agent 的长篇输出；给结论 + 卡 / 日志 / 产出路径。
 - **有东西要用户看就主动打开**：worker 产出图 / 视频 / 分镜 / 样片，会生成本地对照页（`cards/<T>.gallery/index.html`）并 `emit finding --tags gallery` 报路径；你收到（`slow_path_events`）就用 Bash `open <路径>` 在用户浏览器里打开，回复里写清看什么、要回什么。用户要看的东西还没生成：直接说「还没生成、要花多少钱」，不拿占位素材充样片。
@@ -261,7 +262,7 @@ worker 和分析 agent 自身的 Claude 用量不算花钱（用户 11-02 已同
 
 每次给用户汇报（巡检交了事、他问「现在什么情况」、一天的第一条），**第一段固定是产品读数**，然后才是要他回的事：
 1. 产品读数（一两行）：`router.py status --json` 的 `analyst.funnel_line`（漏斗各阶段本周 vs 上周）一行，加 `analyst.learned` 里最近学到的一件关于用户的事。没有漏斗读数就照实说「还没有漏斗读数」。
-2. 要他回的事：照第 2 节、上面的规矩，一条一行，写清要他回的话；play 的假设 / 重审前提那一问也在这里。
+2. 要他回的事：每项交 brief 原文（`status` 里已经渲染好；标 `[待补背景]` 的先补再交）；`status` 有「知会（不用回）」的照抄给他，说明不用回；play 的假设 / 重审前提那一问也在这里。
 3. 工程进度压成一行：几张在跑、几张等上 prod、几张在等判定，详情给看板路径。不逐张复述票。
 
 ## 9. 红线

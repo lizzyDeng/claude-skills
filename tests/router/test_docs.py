@@ -505,3 +505,14 @@ def test_worker_doc_card_has_user_summary_before_self_check():
     for k in ("问题", "解决什么", "方案要点", "代价", "要用户定什么"):
         assert k in tail, k
     assert "submit-card" in tail and "票号" in tail
+
+
+def test_skill_brief_protocol():
+    text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    s1, s2, s4, s5, s8 = (_section(text, h) for h in ("1.", "2.", "4.", "5.", "8."))
+    assert "[待补背景]" in s1 and "brief-context" in s1 and "router.py brief" in s1 and "[router 处理]" in s1
+    rows = {m.group(1): line for line in s2.splitlines() for m in [re.match(r"^\|\s*`([a-z_]+)`", line)] if m}
+    assert "≤ 100 字" not in rows["new_queue"] and "router.py brief" in rows["new_queue"]
+    assert "给用户的摘要" in s4 and "router.py brief" in s4
+    assert "--notice" in s5 and "所有票" in s5
+    assert "每条 ≤ 100 字" not in s8 and "brief" in s8 and "知会" in s8
