@@ -192,3 +192,84 @@ def test_log_has_no_message_text(owner, online):
     log = (store.home() / "logs" / "listener.log").read_text()
     assert "om_1" in log and "stored" in log
     assert "机密正文xyz-42" not in log and "陌生人正文abc-7" not in log
+
+
+# ---- hc 叫醒：总管跑在 Herdr 里时，listener 用 hc send 推一句固定的话，替掉 Monitor + cron 心跳 ----
+# 11-24 两次：Monitor 到期的通知叫不醒空闲的总管，用户在终端打「？」才续上。hc send 等于替用户打字，空闲也会醒。
+
+@pytest.fixture
+def fake_hc(tmp_path, monkeypatch):
+    """假 hc：每次调用的参数一行记进 hc.log；get 按 FAKE_HC_STATE 回（missing = 找不到，退出 3），send 按 FAKE_HC_SEND_RC 退出。"""
+    log = tmp_path / "hc.log"
+    exe = tmp_path / "hc"
+    exe.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$FAKE_HC_LOG"\n'
+                   'if [ "$1" = get ]; then [ "$FAKE_HC_STATE" = missing ] && exit 3; '
+                   'printf \'{"state": "%s"}\\n\' "$FAKE_HC_STATE"; exit 0; fi\n'
+                   'if [ "$1" = send ]; then exit "${FAKE_HC_SEND_RC:-0}"; fi\n')
+    exe.chmod(0o755)
+    monkeypatch.setenv("LARK_RELAY_HC", str(exe))
+    monkeypatch.setenv("FAKE_HC_LOG", str(log))
+    monkeypatch.setenv("FAKE_HC_STATE", "live")
+    return log
+
+
+@pytest.fixture
+def in_herdr():
+    store.write_json(store.DISPATCHER, {"name": "aon-plugin-73", "terminal": "t9"})
+
+
+def sends(log):
+    return [l for l in log.read_text().splitlines() if l.startswith("send ")] if log.exists() else []
+
+
+def test_wake_pings_dispatcher_terminal_with_fixed_text(fake_hc, in_herdr):
+    store.append_message(m("om_1", text="机密正文xyz-42"))
+    assert listener.wake() == "woke"
+    [line] = sends(fake_hc)
+    assert line.startswith("send t9 【lark-relay】") and "feed" in line     # 只叫它去跑 relay feed
+    assert "机密正文xyz-42" not in line                                      # 原文不进终端：hc send 等于用户本人打字
+
+
+def test_wake_without_terminal_does_nothing(fake_hc):
+    store.write_json(store.DISPATCHER, {"name": "aon-plugin-73"})          # 总管不在 Herdr 里：照旧走 Monitor
+    assert listener.wake() == "no_terminal"
+    assert sends(fake_hc) == []
+
+
+@pytest.mark.parametrize("rc,result", [(9, "blocked"), (3, "offline"), (11, "offline"), (1, "failed")])
+def test_wake_reports_why_send_failed(fake_hc, in_herdr, monkeypatch, rc, result):
+    monkeypatch.setenv("FAKE_HC_SEND_RC", str(rc))
+    assert listener.wake() == result
+
+
+def test_handle_dispatcher_in_herdr_requests_wake_instead_of_offline_reply(owner, fake_hc, in_herdr, monkeypatch):
+    calls = []
+    monkeypatch.setattr(listener, "request_wake", lambda: calls.append(1))
+    api = FakeApi()
+    assert listener.handle(m("om_1"), api) == "stored"                     # 没挂 Monitor（没有消费心跳）也算在线
+    assert api.replies == [] and calls == [1]
+
+
+@pytest.mark.parametrize("state", ["missing", "finished"])
+def test_handle_dispatcher_terminal_gone_replies_offline(owner, fake_hc, in_herdr, monkeypatch, state):
+    monkeypatch.setenv("FAKE_HC_STATE", state)
+    calls = []
+    monkeypatch.setattr(listener, "request_wake", lambda: calls.append(1))
+    api = FakeApi()
+    assert listener.handle(m("om_1"), api) == "stored_offline_notified"
+    assert api.replies == [("om_1", OFFLINE)] and calls == []
+
+
+def test_request_wake_coalesces_a_burst_into_one_ping(fake_hc, in_herdr, monkeypatch):
+    monkeypatch.setattr(listener, "COALESCE_S", 0.2)
+    for _ in range(3):                                                     # 补齐一次存下好几条
+        listener.request_wake()
+    listener._waker.join(5)
+    assert len(sends(fake_hc)) == 1
+
+
+def test_reping_due():
+    assert not listener.reping_due(pending=0, last_ping=None, now=1000.0)
+    assert listener.reping_due(pending=2, last_ping=None, now=1000.0)      # listener 刚重启、还有没处理的
+    assert not listener.reping_due(pending=2, last_ping=1000.0 - 299, now=1000.0)
+    assert listener.reping_due(pending=2, last_ping=1000.0 - 300, now=1000.0)   # 5 分钟还没 ack：再叫一次

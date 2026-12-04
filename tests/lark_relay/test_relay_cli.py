@@ -141,6 +141,33 @@ def test_reply_with_images_uploads_then_posts(fake_http, tmp_path):
     assert post["content"][-2:] == [[{"tag": "img", "image_key": "img_a"}], [{"tag": "img", "image_key": "img_b"}]]
 
 
+def test_reply_forward_file_sends_full_text_after_post(fake_http, tmp_path):
+    store.append_message(msg("om_a"))
+    note = tmp_path / "note.txt"
+    note.write_text("Hi team,\n" + "x" * 900 + "\nThanks!", encoding="utf-8")   # 对外长文：不受每行 50 字限制
+    env = fake_http([OK_REPLY, {"code": 0, "data": {"message_id": "om_bot2"}}])
+    rc, out = run(*reply_args(), "--forward-file", str(note), env=env)
+    assert rc == 0 and out == [{"ok": True, "sent": "om_bot1", "forward_sent": "om_bot2"}]
+    calls = fake_http.calls()
+    assert [c["body"]["msg_type"] for c in calls] == ["post", "text"]
+    assert json.loads(calls[1]["body"]["content"])["text"] == note.read_text(encoding="utf-8")
+
+
+def test_reply_forward_file_rejects_bad_files(fake_http, tmp_path):
+    store.append_message(msg("om_a"))
+    env = fake_http([OK_REPLY, OK_REPLY])
+    empty = tmp_path / "empty.txt"
+    empty.write_text("  \n", encoding="utf-8")
+    leak = tmp_path / "leak.txt"
+    leak.write_text("see R12 for details", encoding="utf-8")
+    huge = tmp_path / "huge.txt"
+    huge.write_text("y" * 8001, encoding="utf-8")
+    for f in (tmp_path / "missing.txt", empty, leak, huge):
+        rc, out = run(*reply_args(), "--forward-file", str(f), env=env)
+        assert rc != 0 and out[0]["ok"] is False, f
+    assert fake_http.calls() == []                       # 校验在发之前，什么都没发出去
+
+
 def test_reply_rejects_bad_images(fake_http, tmp_path):
     store.append_message(msg("om_a"))
     env = fake_http([OK_REPLY])
@@ -195,6 +222,14 @@ def test_feed_reports_listener_down_once():
     rc, out = run("feed", "--follow", "--max-seconds", "2.5")
     assert rc == 0
     assert [o["kind"] for o in out].count("listener_down") == 1
+
+
+def test_status_reports_feed_consumer():
+    rc, out = run("status")
+    assert out[0]["feed"] == {"alive": False, "age_s": None}      # 没人在消费 feed
+    store.heartbeat(store.CONSUMER)
+    rc, out = run("status")
+    assert out[0]["feed"]["alive"] is True and out[0]["feed"]["age_s"] < 5
 
 
 def test_status_counts():
@@ -253,6 +288,18 @@ def test_task_get_reports_latest_entry_in_chain():
 def test_dispatcher_name():
     assert run("dispatcher", "set", "my-app-3e")[0] == 0
     assert run("dispatcher", "get")[1][0]["name"] == "my-app-3e"
+
+
+def test_dispatcher_set_records_hc_terminal():
+    rc, out = run("dispatcher", "set", "aon-plugin-73", "--terminal", "t9")
+    assert rc == 0 and out[0]["terminal"] == "t9"
+    assert run("dispatcher", "get")[1][0] == {"ok": True, "name": "aon-plugin-73", "terminal": "t9"}
+
+
+def test_dispatcher_set_without_terminal_clears_it():
+    run("dispatcher", "set", "aon-plugin-73", "--terminal", "t9")
+    run("dispatcher", "set", "aon-plugin-73")                  # 总管换到 Herdr 外面：listener 退回 Monitor 那条路
+    assert run("dispatcher", "get")[1][0]["terminal"] is None
 
 
 def test_task_set_on_followup_redirects_to_root():
@@ -361,3 +408,24 @@ def test_task_list_open_skips_reply_only_records(fake_http):
     assert rc == 0
     rc, out = run("task", "list", "--open")
     assert rc == 0 and list(out[0]["tasks"]) == ["R1"]
+
+
+def test_second_home_gets_its_own_launchd_label(tmp_path):
+    # 个人项目要另一个机器人：LARK_RELAY_HOME=~/.config/lark-relay-kiln 装 listener，不能把默认那个 bootout 掉
+    h = tmp_path / "lark-relay-kiln"
+    (h / "venv" / "bin").mkdir(parents=True)
+    (h / "venv" / "bin" / "python").write_text("")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    fake = bindir / "launchctl"
+    fake.write_text('#!/bin/sh\necho "$*" >> "$FAKE_LAUNCHCTL_LOG"\n[ "$1" = print ] && exit 113\nexit 0\n')
+    fake.chmod(0o755)
+    log = tmp_path / "lc.log"
+    env = {"PATH": f"{bindir}:{os.environ['PATH']}", "HOME": str(tmp_path / "fakehome"),
+           "FAKE_LAUNCHCTL_LOG": str(log), "LARK_RELAY_HOME": str(h)}
+    rc, out = run("listener", "install", env=env)
+    assert rc == 0, out
+    agents = tmp_path / "fakehome" / "Library" / "LaunchAgents"
+    assert [p.name for p in agents.iterdir()] == ["com.lark-relay-kiln.listener.plist"]
+    assert "com.lark-relay.listener" not in log.read_text().replace("com.lark-relay-kiln.listener", "")
+    assert f"<string>{h}</string>" in (agents / "com.lark-relay-kiln.listener.plist").read_text()
