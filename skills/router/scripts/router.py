@@ -2963,6 +2963,56 @@ def cmd_brief(a, env):
     return {"ok": True, "qid": a.qid, "text": text}
 
 
+def _card_section(text: str, head: str):
+    m = re.search(r"^##\s*" + re.escape(head) + r"[^\n]*\n(.*?)(?=^##\s|\Z)", text, re.S | re.M)
+    return m.group(1).strip() if m else None
+
+
+def _card_item(text: str, n: int) -> str:
+    """卡里第 n 项（以「n.」或「**n.」开头的那段），到下一个编号项或下一节为止。"""
+    out, take = [], False
+    for line in text.splitlines():
+        bare = line.strip().strip("*#").strip()
+        if take and (re.match(r"^\d+[\.\、]", bare) or line.startswith("#")):
+            break
+        if take and line.strip():
+            out.append(line.strip())
+        if re.match(rf"^{n}[\.\、]", bare):
+            take = True
+            out.append(line.strip())                  # 标题行本身常带着内容（「7. 代码面：…，半天」）
+    return "\n".join(out)
+
+
+def cmd_brief_context(a, env):
+    """写 brief 要用的材料一次给齐（只读，不存盘）：这一项、票、原文里提到的别的票、卡的摘要、最近事件。"""
+    import board
+    with env.locked():
+        st = store.load_state(env.state_path)
+    v = _queue_item_view(st, a.qid)
+    tk = st["tickets"]
+    t = tk.get(v.get("ticket") or "")
+    ticket = None if t is None else {
+        "title": t.get("title"), "kind": store.ticket_kind(t), "status": t.get("status"),
+        "problem": t.get("problem"), "why": t.get("why"), "segment": t.get("segment"), "want": t.get("want"),
+        "walls_open": [w.get("text") for w in t.get("walls") or [] if w.get("status") == "open"]}
+    mentioned = {}
+    for tid in re.findall(r"(?<![A-Za-z0-9])T\d+(?!\d)", v.get("summary") or ""):
+        if tid != v.get("ticket") and tid in tk and tid not in mentioned:
+            mentioned[tid] = {"title": tk[tid].get("title"),
+                              "problem": (tk[tid].get("problem") or "").strip().split("\n")[0]}
+    card = None
+    path = store._card_path(st, v)
+    if path and Path(path).exists():
+        text = Path(path).read_text(encoding="utf-8")
+        summary = _card_section(text, "给用户的摘要")
+        card = {"summary": summary} if summary else {"direction": _card_direction(text), "workload": _card_item(text, 7)}
+    evs = events.read_all(env.home, v["ticket"])[-5:] if v.get("ticket") else []
+    return {"ok": True,
+            "item": {k: v.get(k) for k in ("id", "kind", "topic", "ticket", "summary", "basis")},
+            "required": list(briefs.required(v["kind"])), "say": board._say(v), "ticket": ticket,
+            "mentioned": mentioned, "card": card, "events": [e.get("summary") for e in evs]}
+
+
 def cmd_status(a, env):
     with env.locked():
         st = store.load_state(env.state_path)
@@ -3060,6 +3110,8 @@ def build_parser():
     s.add_argument("tickets", nargs="*")
     s = sub.add_parser("brief", help="给决定单上要用户拍板的一项写决策摘要（校验过才存）")
     s.add_argument("qid"); s.add_argument("--from", dest="source", required=True)
+    s = sub.add_parser("brief-context", help="只读：写 brief 要用的材料（票、提到的别的票、卡的摘要、最近事件）")
+    s.add_argument("qid")
     s = sub.add_parser("answer", help="回答决定单上的一项，原话转给 worker")
     s.add_argument("qid"); s.add_argument("text")
     s.add_argument("--reject", action="store_true", help="驳回方向卡：worker 回第 1 段重写")

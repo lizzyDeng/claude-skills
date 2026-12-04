@@ -77,3 +77,51 @@ def test_worker_cannot_run_brief(proj):
     _q(proj, "card")
     r = proj.run("brief", "Q1", "--from", _put(proj, CARD_OK), env={"ROUTER_TICKET": "T1"}, check=False)
     assert r.returncode == 2 and "worker 不许调用" in r.stdout
+
+
+# ---- brief-context ----
+
+SUMMARY_CARD = ("## 方向卡\n**3. 方案方向**\n- 拆 tells 为三项\n**4. 为什么不选另一种做法**\ny\n"
+                "**7. 要改的代码面、预估工作量**\n- weekly-report，约半天\n**8. 什么情况下会停**\nz\n")
+
+
+def _ctx_state(proj, card_text):
+    s = seed(proj, T209=("await_card", ["a"], {"title": "周报连错库", "problem": "周报连旧库\n第二行",
+                                                 "card": {"path": str(proj.home / "cards" / "T209.md")}}),
+             T197=("paused", ["b"], {"title": "开了口但接不住", "problem": "新用户开口后聊不下去\n细节"}))
+    s["queue"] = [{"id": "Q1", "ticket": "T209", "kind": "card", "summary": "T209 方向卡 v1：维护（解锁 T197）",
+                   "created_at": "t", "notified_at": "t"}]
+    s["seq"]["queue"] = 1
+    _write_state(proj, s)
+    card = proj.home / "cards" / "T209.md"
+    card.parent.mkdir(exist_ok=True)
+    card.write_text(card_text)
+
+
+def test_brief_context_translates_other_ticket_numbers(proj):
+    _ctx_state(proj, SUMMARY_CARD)
+    ctx = proj.out("brief-context", "Q1")
+    assert ctx["mentioned"] == {"T197": {"title": "开了口但接不住", "problem": "新用户开口后聊不下去"}}
+    assert ctx["required"] == ["title", "problem", "reply", "plan", "cost", "recommend"]
+    assert ctx["item"]["id"] == "Q1" and ctx["item"]["basis"] and ctx["ticket"]["title"] == "周报连错库"
+    assert ctx["say"]
+
+
+def test_brief_context_reads_card_summary_section(proj):
+    _ctx_state(proj, SUMMARY_CARD + "\n## 给用户的摘要\n问题：甲\n解决什么：乙\n\n## 交卡前自查\n- 已做：x\n")
+    card = proj.out("brief-context", "Q1")["card"]
+    assert card["summary"].startswith("问题：甲") and "交卡前自查" not in card["summary"]
+
+
+def test_brief_context_falls_back_to_direction_and_workload(proj):
+    _ctx_state(proj, SUMMARY_CARD)
+    c = proj.out("brief-context", "Q1")["card"]
+    assert "拆 tells" in c["direction"] and "半天" in c["workload"] and "什么情况下会停" not in c["workload"]
+
+
+def test_brief_context_is_read_only(proj):
+    _ctx_state(proj, SUMMARY_CARD)
+    before = (proj.home / "state.json").read_text()
+    proj.out("brief-context", "Q1")
+    assert (proj.home / "state.json").read_text() == before
+    assert proj.run("brief-context", "Q9", check=False).returncode == 1
