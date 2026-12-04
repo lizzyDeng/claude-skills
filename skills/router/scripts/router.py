@@ -20,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import analyst  # noqa: E402
+import brief as briefs  # noqa: E402
 import discover  # noqa: E402
 import events  # noqa: E402
 import github  # noqa: E402
@@ -33,7 +34,8 @@ RESUME_KINDS = {"card", "spend", "direction", "stuck", "conflict"}
 ROUTER_ONLY = {"draft", "add", "start", "answer", "submit-card", "decide", "revoke", "tell", "stop", "takeover",
                "handback", "prioritize", "walkthrough-done", "prod-batch", "released", "postlaunch-result", "surfaces",
                "ack-slow", "review-pack", "review-canary", "propose", "verdict", "apply-daily", "analyst", "maint", "impact",
-               "redirect", "close", "absorb", "migrate-apply", "merge", "walls", "daemon", "feed", "ack"}
+               "redirect", "close", "absorb", "migrate-apply", "merge", "walls", "daemon", "feed", "ack",
+               "brief", "brief-context"}
 # answer --as-router 只收这几类、且只收票级授权的业务票：方向卡（card）、花钱 / 撤不回 / 发商店包（spend）、判真、关票、
 # 有害 / 退回（harm、return）都归用户；方向项里问「要下一个方向吗」（next）和「核心假设被推翻」（assumption）也归用户（v2.1 第 1 条）
 AS_ROUTER_KINDS = {"direction", "stuck", "conflict"}
@@ -2937,6 +2939,30 @@ def _status_tickets(st) -> dict:
     return out
 
 
+def _queue_item_view(st, qid) -> dict:
+    v = next((x for x in store.queue_view(st) if x["id"] == qid), None)
+    if v is None:
+        raise Fail(f"决定单里没有 {qid}")
+    return v
+
+
+def cmd_brief(a, env):
+    """router 写给用户的决策摘要：校验过才存进这一项（再写一次就覆盖），返回渲染好的文本，交给用户的就是它。"""
+    try:
+        data = json.loads(Path(a.source).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise Fail(f"读不了 brief 文件 {a.source}：{e}")
+    with env.state() as st:
+        v = _queue_item_view(st, a.qid)
+        errs = briefs.validate(v, data)
+        if errs:
+            raise Fail("brief 不合格：" + "；".join(errs), errors=errs)
+        q = next(x for x in st["queue"] if x["id"] == a.qid)
+        q["brief"] = {**{k: data[k] for k in briefs.FIELDS if k in data}, "at": env.now(), "basis": v["basis"]}
+        text = briefs.render(v, q["brief"], store._card_path(st, q))      # 存盘后 env.state 会重画看板
+    return {"ok": True, "qid": a.qid, "text": text}
+
+
 def cmd_status(a, env):
     with env.locked():
         st = store.load_state(env.state_path)
@@ -3032,6 +3058,8 @@ def build_parser():
     s = sub.add_parser("start", help="用户说 start：建 issue、进队列、派")
     s.add_argument("--all", action="store_true")
     s.add_argument("tickets", nargs="*")
+    s = sub.add_parser("brief", help="给决定单上要用户拍板的一项写决策摘要（校验过才存）")
+    s.add_argument("qid"); s.add_argument("--from", dest="source", required=True)
     s = sub.add_parser("answer", help="回答决定单上的一项，原话转给 worker")
     s.add_argument("qid"); s.add_argument("text")
     s.add_argument("--reject", action="store_true", help="驳回方向卡：worker 回第 1 段重写")

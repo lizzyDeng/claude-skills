@@ -15,6 +15,8 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import brief as briefs
+
 DRAFT = "draft"
 QUEUED = "queued"
 KICKOFF = "kickoff"
@@ -636,8 +638,15 @@ def queue_blocks(state, q) -> int:
     return (1 if t["status"] not in (DONE, SKIP) else 0) + len(blocked)
 
 
+def _card_path(state, q):
+    if q.get("kind") != "card":
+        return None
+    return ((state["tickets"].get(q.get("ticket") or "") or {}).get("card") or {}).get("path")
+
+
 def queue_view(state) -> list:
     """决定单的读视图：每项浅拷贝 + 现算 blocks；start 项的「几张」按当前草稿重写；按 (-impact, -blocks, 序号) 排。
+    每项再挂 brief 视图：basis（现在的指纹）；存的 brief 指纹对得上 ⇒ brief / brief_text，对不上 ⇒ brief_stale（当没有）。
     只读：不改 state 本身（status 这类只读命令不存盘）。"""
     out = []
     for q in state["queue"]:
@@ -646,6 +655,12 @@ def queue_view(state) -> list:
         if q.get("kind") == "start":
             v["summary"] = f"派发单已备好（{v['blocks']} 张）"
         v["impact"] = queue_impact(state, q)
+        v["basis"] = briefs.fingerprint(v)
+        saved = q.get("brief") if isinstance(q.get("brief"), dict) else None
+        fresh = saved is not None and saved.get("basis") == v["basis"]
+        v["brief"] = saved if fresh else None
+        v["brief_stale"] = saved is not None and not fresh
+        v["brief_text"] = briefs.render(v, saved, _card_path(state, q)) if fresh else None
         out.append(v)
     return sorted(out, key=lambda v: (-v["impact"], -v["blocks"], int(v["id"][1:])))
 
