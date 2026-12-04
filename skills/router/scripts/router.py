@@ -2245,9 +2245,14 @@ def _prod_item(env, st, check=None):
     waiting = sorted((tid for tid, t in tk.items() if t["status"] == store.AWAIT_PROD), key=num)
     ready = [tid for tid in waiting if not store.router_owned(tk[tid])]
     if not _needs_batch(st):
-        st["queue"] = [q for q in st["queue"] if q["kind"] != "prod"]
+        summary = f"上 prod：{' '.join(ready)}"
+        keep = next((q for q in st["queue"] if q["kind"] == "prod" and not q.get("batch") and q["summary"] == summary),
+                    None) if ready else None          # 待上的票没变：保留原项和 Qn（brief 跟着项走）
+        st["queue"] = [q for q in st["queue"] if q["kind"] != "prod" or q is keep]
+        if keep is not None:
+            return keep["id"], ready, [], None, None
         if ready:
-            return store.push_queue(st, None, "prod", f"上 prod：{' '.join(ready)}", env.now()), ready, [], None, None
+            return store.push_queue(st, None, "prod", summary, env.now()), ready, [], None, None
         return None, [], [], None, None
     members = [tid for tid, t in tk.items() if store.staging_pending(t)]
     tids = sorted(set(members) | set(waiting), key=num)

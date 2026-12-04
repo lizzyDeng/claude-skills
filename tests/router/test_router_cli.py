@@ -1751,3 +1751,13 @@ def test_rerelease_restarts_postlaunch_and_keeps_previous_round(proj):
     t = proj.state()["tickets"]["T1"]
     assert t["status"] == "postlaunch" and t["postlaunch"]["results"] == []      # 从新的 t0 重新查
     assert t["postlaunch_prev"] == [first]                                       # 上一轮的结论留档
+
+
+def test_prod_batch_keeps_v1_prod_item_when_ready_unchanged(proj):
+    """v1 的 prod 项：待上 prod 的票没变就保留原项和 Qn，不删了重推（brief 跟着项走，重推会让 brief 白写）。"""
+    seed(proj, T1=("await_prod", ["a"]), T2=("await_prod", ["b"]))
+    first = proj.out("prod-batch")
+    q1 = [q["id"] for q in proj.state()["queue"] if q["kind"] == "prod"]
+    proj.out("prod-batch")
+    q2 = [q["id"] for q in proj.state()["queue"] if q["kind"] == "prod"]
+    assert len(q1) == 1 and q1 == q2, (first, q1, q2)

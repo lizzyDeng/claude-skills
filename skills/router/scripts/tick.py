@@ -34,7 +34,7 @@ import store
 import surfaces
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
-WAKE_KEYS = ("new_queue", "slow_path_events", "external_deliveries", "cards_for_review",
+WAKE_KEYS = ("new_queue", "brief_needed", "slow_path_events", "external_deliveries", "cards_for_review",
              "postlaunch_due", "rollback_needed", "no_entry", "return_to_user", "analyst_done", "releases_unlabeled",
              "prod_ready")
 # 零代码仓内票（只改配置，没有 PR）报 impl_done 后的「在等什么」：router 在用户放行上 prod 后执行配置，再 released --t0
@@ -72,7 +72,7 @@ def _ts(s):
 
 
 def _empty_res() -> dict:
-    return {"dispatched": [], "dispatch_failed": [], "new_queue": [],
+    return {"dispatched": [], "dispatch_failed": [], "new_queue": [], "brief_needed": [],
             "slow_path_events": [], "external_deliveries": [], "cards_for_review": [], "postlaunch_due": [],
             "notified": False, "errors": []}
 
@@ -1387,6 +1387,25 @@ class Run:
             self.res["errors"].append(f"dispatch {tid}（阶段 recover）：{reason}；保留启动意图，本票不派、不杀")
 
     # ---- 7 ----
+    def step6b_briefs(self):
+        """决定单上还没有能用的 brief 的项（新项、或内容变了 brief 作废）：每个指纹只报一次，一轮合成一条 brief_needed。
+        本轮新进决定单的项已经在 new_queue 里叫 router 了，只记下指纹不重报；代码面冲突项不收 brief。"""
+        new, qids, stale = set(self.res["new_queue"]), [], []
+        items = {q["id"]: q for q in self.state["queue"]}
+        for v in store.queue_view(self.state):
+            q = items[v["id"]]
+            if v["kind"] == "conflict" or v["brief"] is not None or q.get("brief_asked") == v["basis"]:
+                continue
+            q["brief_asked"] = v["basis"]
+            if v["id"] in new:
+                continue
+            qids.append(v["id"])
+            if v["brief_stale"]:
+                stale.append(v["id"])
+        if qids:
+            order = lambda x: int(x[1:])
+            self.res["brief_needed"] = [{"qids": sorted(qids, key=order), "stale": sorted(stale, key=order)}]
+
     def step7_board_and_notify(self):
         # Lark 只在这里发（R4）：前台命令写进决定单的项、上一轮没发出去的项，都由这一轮推；先推再画看板（横幅是新的）
         lark = self.cfg.get("lark_config") or None
@@ -1529,7 +1548,7 @@ def run(ctx, root, cfg, resurface=False, by="tick") -> dict:
             r.res["errors"].append(f"feed 清理：{e!r}")
         for step in (r.step0_weekly, r.step_analyst, r.step_maint_start, r.step1_external, r.step2_exits, r.step3_events,
                      r.step4_patrol, r.step4b_postlaunch, r.step5_merge, r.step5b_issue_sync, r.step6_dispatch,
-                     r.step7_board_and_notify):
+                     r.step6b_briefs, r.step7_board_and_notify):
             try:
                 step()
             except Exception as e:  # 一步出错不拖垮整轮；错误交给 router
