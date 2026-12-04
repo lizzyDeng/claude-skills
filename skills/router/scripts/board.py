@@ -271,6 +271,16 @@ def _queue_row(state, q) -> str:
             f'{body}</div><span class="say">{_e(say)}</span></div>')
 
 
+def _notices(state) -> str:
+    """外部 session 撞锁的知会：router 已处理，给用户看一眼，不用回。"""
+    ns = state.get("notices") or []
+    if not ns:
+        return ""
+    rows = "".join(f'<div class="row"><span class="id">知会</span><span>{_e(n.get("text", ""))}</span><span></span></div>'
+                   for n in ns)
+    return f'<h2>知会（不用回）</h2>\n<div class="log">{rows}</div>\n'
+
+
 def _waiting(queue):
     """「等你」只放有 brief 的项；没 brief 的、代码面冲突项留给 router，只报个数。"""
     ready = [q for q in queue if q["kind"] != "conflict" and q.get("brief_text")]
@@ -364,7 +374,7 @@ def render(state, decisions, events, now, slots=None, learned=None) -> str:
 </div>
 <h2>等你</h2>
 <div class="decide">{rows}</div>
-{pending}<h2>全部 issue</h2>
+{pending}{_notices(state)}<h2>全部 issue</h2>
 <div class="tabs" role="group" aria-label="筛选">{tabs}</div>
 <div id="list">
 {cards}

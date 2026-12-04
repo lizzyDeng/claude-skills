@@ -540,8 +540,8 @@ def _check_as_router(st, q, reject) -> None:
     if reject:
         raise Fail("--as-router 不能和 --reject 一起用")
     t = st["tickets"].get(q["ticket"] or "")
-    if q["kind"] == "conflict" and t and store.ticket_kind(t) == "maint":
-        return                                       # 维护票的代码面冲突项 router 也能回（v2.1 补充 B）
+    if q["kind"] == "conflict":
+        return                                       # 代码面冲突一律归 router，不看票的类型（老票、维护票、业务票）
     if not t or not store.router_owned(t):
         raise Fail(f"{q['id']} 不是票级授权的业务票的项：只能由用户回（去掉 --as-router，照用户原话答）")
     if q["kind"] not in AS_ROUTER_KINDS:
@@ -549,6 +549,46 @@ def _check_as_router(st, q, reject) -> None:
     if q.get("topic") in USER_TOPICS:
         raise Fail(f"{q['id']} 问的是方向（{q['topic']}）：方向归用户定，router 不能代答。要出新方向卡交用户："
                    f"router.py redirect {q['ticket']} --new-card；用户给了方向：照原话 answer（不加 --as-router）")
+
+
+_EXT_SUMMARY = re.compile(r"^外部 session (\S+) 改了 (T\d+) 锁着的代码面 (\S+)")
+
+
+def _external_conflict(st, q):
+    """外部 session 撞锁的冲突项 → (worktree 名, 冲突 key 或 None)；别的项 → None。
+    新项带 external / conflict_key；老项（没有这两个字段）按 summary 认，key 到 conflicts_reported 里找。"""
+    if q["kind"] != "conflict":
+        return None
+    if q.get("external"):
+        return q["external"], q.get("conflict_key")
+    m = _EXT_SUMMARY.match(q.get("summary") or "")
+    if not m:
+        return None
+    name, tid, surf = m.groups()
+    if re.fullmatch(r"router-T\d+", name):          # v2.1 之前误报的 router 自己的 worktree：不是用户的 session
+        return None
+    for k in st.get("conflicts_reported") or []:
+        parts = k.rsplit("|", 2)
+        if len(parts) == 3 and Path(parts[0]).name == name and parts[1:] == [surf, tid]:
+            return name, k
+    return name, None
+
+
+def _take_notice(env, st, q, as_router, notice) -> None:
+    """router 代答外部 session 撞锁的冲突项必须带一行知会（给用户看，不用回）；别的项不收 --notice。Fail 不存盘。"""
+    ext = _external_conflict(st, q)
+    if notice is not None and not (as_router and ext):
+        raise Fail("--notice 只用于 router 代答（--as-router）外部 session 撞锁的冲突项")
+    if not (as_router and ext):
+        return
+    if notice is None:
+        raise Fail(f"{q['id']} 是外部 session（{ext[0]}）撞锁：要带 --notice \"<一行：哪个 session、哪块代码、"
+                   "和哪件事撞了、你怎么处理的>\"，这一行会给用户看")
+    errs = briefs.check_notice(notice, ext[0])
+    if errs:
+        raise Fail("知会不合格：" + "；".join(errs), errors=errs)
+    st.setdefault("notices", []).append({"qid": q["id"], "key": ext[1], "worktree": ext[0], "text": notice,
+                                         "at": env.now()})
 
 
 def _conflict_resumable(t) -> bool:
@@ -573,6 +613,7 @@ def cmd_answer(a, env):
             raise Fail(f"--go 只用于整批 prod 项（放行整批上 prod）；{q['id']} 是 {q['kind']} 项：去掉 --go，照原话回答")
         if as_router:
             _check_as_router(st, q, a.reject)
+        _take_notice(env, st, q, as_router, getattr(a, "notice", None))
         if q["kind"] in ("verify_problem", "close"):      # 格式不对 ⇒ Fail，不存盘：项留在决定单里
             return _answer_business(env, st, q, a.text)
         said = " ".join(a.text.splitlines())
@@ -3049,7 +3090,7 @@ def cmd_status(a, env):
     if a.json:
         return {"ok": True, "counts": counts, "slots": slots, "used": used, "queue": queue,
                 "tickets": _status_tickets(st), "external": st["external"], "batch": st["batch"],
-                "daemon": dmn, "feed_unacked": unacked,
+                "daemon": dmn, "feed_unacked": unacked, "notices": st.get("notices") or [],
                 "analyst": {"funnel": funnel, "funnel_line": analyst.funnel_line(funnel), "learned": learned}}
     lines = [f"产品读数：{analyst.funnel_line(funnel)}"
              + (f" · 最近学到：{learned[-1]['text']}" if learned else ""),
@@ -3060,6 +3101,9 @@ def cmd_status(a, env):
              f" · 没 ack 的事件 {unacked} 条",
              "决定单：" + ("" if queue else "（空）")]
     lines += _queue_lines(queue)
+    if st.get("notices"):
+        lines.append("知会（不用回）：")
+        lines += [f"  {n.get('text', '')}" for n in st["notices"]]
     lines.append("票：")
     for tid in sorted(st["tickets"], key=lambda x: int(x[1:])):
         t = st["tickets"][tid]
@@ -3141,6 +3185,7 @@ def build_parser():
     s.add_argument("--as-router", action="store_true",
                    help="router 按票级授权代答（只收业务票的技术细节类方向项 / 卡住 / 冲突项；方向卡、下一个方向、"
                         "核心假设被推翻归用户）：标为 router 决定，不冒充用户原话")
+    s.add_argument("--notice", help="router 代答外部 session 撞锁的冲突项时必带：给用户的一行知会（不用他回）")
     s.add_argument("--go", action="store_true",
                    help="整批 prod 项：router 读懂用户原话是放行整批才加；不带一律不放行（只记原话、项留着）。别的项带它报错")
     s = sub.add_parser("redirect", help="业务票换方向：用户定的方向（--as-user）或出新方向卡交用户（--new-card）；重新排队派新 worker")

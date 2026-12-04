@@ -494,7 +494,10 @@ class Run:
         for key in sorted(set(current) - reported):
             wt, surf, tid = current[key]
             self.queue(tid, "conflict", f"外部 session {Path(wt).name} 改了 {tid} 锁着的代码面 {surf}")
+            self.state["queue"][-1].update(external=Path(wt).name, conflict_key=key)   # router 代答要带知会
         self.state["conflicts_reported"] = sorted(current)    # 冲突消失后再出现，会再报
+        if self.state.get("notices"):                         # 外部 session 不再占着那块代码：知会移走
+            self.state["notices"] = [n for n in self.state["notices"] if n.get("key") in current]
 
     # ---- 2 ----
     def step2_exits(self):

@@ -1688,3 +1688,31 @@ def test_tick_skips_conflict_and_new_queue_items(proj):
     assert new and res["brief_needed"] == []
     assert all(q.get("brief_asked") for q in proj.state()["queue"] if q["id"] in new)
     assert proj.run()["brief_needed"] == []
+
+
+# ---- 外部 session 撞锁：冲突项记下是谁；知会在冲突消失后移走 ----
+
+EXT = {"/wt/x": {"surfaces": ["her-reply-prompt"], "weight": "light", "active": True, "locking": True}}
+
+
+def _step1(proj, monkeypatch, ext, notices=None):
+    import discover
+    proj.put(T1=running("executing", ["her-reply-prompt"]))
+    monkeypatch.setattr(discover, "scan", lambda *a, **k: ext)
+    s = proj.state()
+    if notices is not None:
+        s["notices"] = notices
+    tick.Run(proj.ctx, proj.root, proj.cfg, s).step1_external()
+    return s
+
+
+def test_step1_marks_external_conflict_item(proj, monkeypatch):
+    s = _step1(proj, monkeypatch, EXT)
+    q = s["queue"][0]
+    assert (q["kind"], q["external"], q["conflict_key"]) == ("conflict", "x", "/wt/x|her-reply-prompt|T1")
+
+
+def test_notice_dropped_when_collision_gone(proj, monkeypatch):
+    s = _step1(proj, monkeypatch, EXT, notices=[{"key": "/wt/x|her-reply-prompt|T1", "text": "a"},
+                                                 {"key": None, "text": "b"}, {"key": "/wt/gone|a|T1", "text": "c"}])
+    assert [n["text"] for n in s["notices"]] == ["a"]

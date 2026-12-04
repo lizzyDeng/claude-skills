@@ -139,3 +139,53 @@ def test_status_text_renders_brief_and_marks_missing(proj):
     txt = proj.run("status").stdout
     assert "  Q1 · 确认方案：周报口径拆成三项" in txt and "  你回：「Q1 同意」" in txt
     assert "  Q2 [待补背景] stuck：卡住了（挡 1 张）" in txt and "  Q3 [router 处理] conflict：撞了" in txt
+
+
+# ---- 代码面冲突归 router；外部 session 撞锁给用户一行知会 ----
+
+KEY = "/w/t168-base|boyfriend-backend|T1"
+NOTICE = "你的 session t168-base 改了 boyfriend-backend，和「缩略图」那件事撞了；已让 worker 等你改完再接着做"
+
+
+def _conflict(proj, summary="T1：要越界：要改 boyfriend-backend", **kw):
+    s = seed(proj, T1=("postlaunch", ["boyfriend-backend"], {"title": "缩略图"}))
+    s["queue"] = [{"id": "Q1", "ticket": "T1", "kind": "conflict", "summary": summary, "created_at": "t",
+                   "notified_at": "t", **kw}]
+    s["seq"]["queue"] = 1
+    s["conflicts_reported"] = [KEY]
+    _write_state(proj, s)
+
+
+def test_as_router_answers_conflict_on_legacy_ticket(proj):
+    _conflict(proj)
+    out = proj.out("answer", "Q1", "等持锁的票放锁再接着做", "--as-router")
+    assert out["ok"] and proj.state()["queue"] == [] and proj.state().get("notices", []) == []
+
+
+def test_external_conflict_requires_valid_notice(proj):
+    _conflict(proj, summary="外部 session t168-base 改了 T1 锁着的代码面 boyfriend-backend",
+              external="t168-base", conflict_key=KEY)
+    for extra in ([], ["--notice", NOTICE + "（T1）"], ["--notice", NOTICE.replace("t168-base", "某个")]):
+        r = proj.run("answer", "Q1", "让 worker 等", "--as-router", *extra, check=False)
+        assert r.returncode == 1 and proj.state()["queue"][0]["id"] == "Q1", extra
+    proj.out("answer", "Q1", "让 worker 等", "--as-router", "--notice", NOTICE)
+    n = proj.state()["notices"][0]
+    assert (n["key"], n["worktree"], n["text"], n["qid"]) == (KEY, "t168-base", NOTICE, "Q1")
+    assert "知会（不用回）：" in proj.run("status").stdout and NOTICE in proj.run("status").stdout
+    assert proj.out("status", "--json")["notices"][0]["text"] == NOTICE
+
+
+def test_legacy_external_conflict_recognised_by_summary(proj):
+    _conflict(proj, summary="外部 session t168-base 改了 T1 锁着的代码面 boyfriend-backend")
+    assert proj.run("answer", "Q1", "让 worker 等", "--as-router", check=False).returncode == 1
+    proj.out("answer", "Q1", "让 worker 等", "--as-router", "--notice", NOTICE)
+    assert proj.state()["notices"][0]["key"] == KEY
+
+
+def test_notice_flag_refused_on_other_items(proj):
+    _conflict(proj)                                           # worker 越界的冲突项：不收 --notice
+    assert proj.run("answer", "Q1", "x", "--as-router", "--notice", NOTICE, check=False).returncode == 1
+    _conflict(proj, summary="外部 session t168-base 改了 T1 锁着的代码面 boyfriend-backend", external="t168-base",
+              conflict_key=KEY)                               # 不是 router 代答：不收 --notice
+    assert proj.run("answer", "Q1", "x", "--notice", NOTICE, check=False).returncode == 1
+    assert proj.state()["queue"][0]["id"] == "Q1"

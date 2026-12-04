@@ -251,3 +251,12 @@ def test_board_escapes_brief_text():
     brief_one(st, "Q1", title="<script>x</script>", problem="<b>粗</b>")
     html = render(st, [], {}, NOW)
     assert "<script>x</script>" not in html and "&lt;script&gt;x&lt;/script&gt;" in html and "&lt;b&gt;粗" in html
+
+
+def test_board_lists_notices():
+    st = make_state(T1=("paused", ["a"]))
+    st["notices"] = [{"qid": "Q1", "key": "k", "worktree": "t168-base", "text": "你的 session t168-base <改了>", "at": "t"}]
+    html = render(st, [], {}, NOW)
+    sec = html[html.index("<h2>知会（不用回）</h2>"):html.index("<h2>全部 issue</h2>")]
+    assert "你的 session t168-base &lt;改了&gt;" in sec
+    assert "知会（不用回）" not in render(make_state(T1=("paused", ["a"])), [], {}, NOW)
