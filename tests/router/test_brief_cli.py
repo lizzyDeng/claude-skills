@@ -127,6 +127,27 @@ def test_brief_context_is_read_only(proj):
     assert proj.run("brief-context", "Q9", check=False).returncode == 1
 
 
+_SAY_CASES = [(k, {}) for k in ("card", "start", "spend", "prod", "handson", "stuck", "direction", "postlaunch",
+                                  "verify_problem", "close", "harm", "return")] + \
+             [("prod", {"batch": [{"ticket": "T1", "state": "ready"}]})] + \
+             [("direction", {"topic": t}) for t in ("base", "retarget", "dispatch", "offrepo", "requeue", "next", "checkout")]
+
+
+def test_brief_context_say_passes_brief_validation_for_every_kind(proj):
+    """brief-context 给的回法照抄进 reply 就能过 brief 校验：只用这一项的 Qn，不带票号。"""
+    for kind, kw in _SAY_CASES:
+        _q(proj, kind, **kw)
+        ctx = proj.out("brief-context", "Q1")
+        r = proj.run("brief", "Q1", "--from", _put(proj, {**CARD_OK, "reply": ctx["say"]}), check=False)
+        assert r.returncode == 0, (kind, kw, ctx["say"], r.stdout)
+
+
+def test_brief_context_lists_every_field_with_its_limit(proj):
+    _q(proj, "card")
+    f = proj.out("brief-context", "Q1")["fields"]
+    assert f == {"title": 30, "problem": 150, "impact": 150, "plan": 250, "cost": 150, "recommend": 150, "reply": 150}
+
+
 # ---- status 文本 ----
 
 def test_status_text_renders_brief_and_marks_missing(proj):

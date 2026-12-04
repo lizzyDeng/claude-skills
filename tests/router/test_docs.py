@@ -516,3 +516,14 @@ def test_skill_brief_protocol():
     assert "给用户的摘要" in s4 and "router.py brief" in s4
     assert "--notice" in s5 and "所有票" in s5
     assert "每条 ≤ 100 字" not in s8 and "brief" in s8 and "知会" in s8
+
+
+def test_skill_documents_brief_schema_and_no_bare_tell_for_queue_rows():
+    text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    s2, s8 = _section(text, "2."), _section(text, "8.")
+    for k in ("title", "problem", "impact", "plan", "cost", "recommend", "reply"):
+        assert f"`{k}`" in s8, k
+    assert "brief-context" in s8 and "Qn" in s8 and all(n in s8 for n in ("30", "250", "150"))
+    rows = {m.group(1): line for line in s2.splitlines() for m in [re.match(r"^\|\s*`([a-z_]+)`", line)] if m}
+    for k in ("return_to_user", "prod_ready"):                 # 这两类会推决定单项：交 brief，不另写一段
+        assert "告诉用户（≤ 100 字）" not in rows[k] and "router.py brief" in rows[k], k

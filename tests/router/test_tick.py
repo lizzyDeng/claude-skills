@@ -1676,6 +1676,25 @@ def test_tick_reports_again_when_brief_goes_stale(proj):
     assert proj.run()["brief_needed"] == [{"qids": ["Q1"], "stale": ["Q1"]}]
 
 
+def test_feed_gets_one_brief_needed_event_per_staleness_cycle(proj):
+    """同一 Qn 原地改写（派发单张数变、批量 prod 项）两次：feed 里要有两条 brief_needed，不能按内容去重吞掉第二条。"""
+    from conftest import brief_one
+    s = _put_queue(proj, ("Q1", "stuck"))
+    brief_one(s, "Q1")
+    store.save_state(proj.home / "state.json", s)
+    proj.run()
+    for summ in ("内容变了", "又变了"):
+        s = proj.state()
+        s["queue"][0]["summary"] = summ
+        store.save_state(proj.home / "state.json", s)
+        assert proj.run()["brief_needed"] == [{"qids": ["Q1"], "stale": ["Q1"]}]
+        s = proj.state()
+        brief_one(s, "Q1")                      # router 照新内容重写 brief
+        store.save_state(proj.home / "state.json", s)
+    feed = [e for e in (proj.home / "feed.jsonl").read_text().splitlines() if '"brief_needed"' in e]
+    assert len(feed) == 2, feed
+
+
 def test_tick_skips_conflict_and_new_queue_items(proj):
     _put_queue(proj, ("Q1", "conflict"))
     s = proj.state()

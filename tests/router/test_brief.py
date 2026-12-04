@@ -64,3 +64,8 @@ def test_check_notice():
     assert brief.check_notice(good.replace("t168-base", "某个"), "t168-base")     # 没写是哪个 session
     assert brief.check_notice(good + "（T168）", "t168-base")
     assert brief.check_notice("字" * 151, None)
+
+
+def test_reply_error_points_to_own_qid():
+    errs = brief.validate(ITEM, {**OK, "reply": "「T209 同意」"})
+    assert any("T209" in e and "Q875" in e for e in errs), errs

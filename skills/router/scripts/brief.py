@@ -22,6 +22,7 @@ _EXTRA = {"card": ("plan", "cost", "recommend"), "spend": ("cost", "recommend"),
 _OTHER = ("start", "stuck", "postlaunch", "verify_problem", "close", "harm", "return")
 REQUIRED = {**{k: BASE + v for k, v in _EXTRA.items()}, **{k: BASE for k in _OTHER}}
 TITLE_MAX, PLAN_MAX, FIELD_MAX = 30, 250, 150
+LIMITS = {k: TITLE_MAX if k == "title" else PLAN_MAX if k == "plan" else FIELD_MAX for k in FIELDS}
 NOTICE_MAX = 150
 
 _B = r"(?<![A-Za-z0-9])"          # 中文和字母之间 \b 不算边界：自己写边界
@@ -60,7 +61,7 @@ def required(kind: str) -> tuple:
 
 
 def _limit(field: str) -> int:
-    return TITLE_MAX if field == "title" else PLAN_MAX if field == "plan" else FIELD_MAX
+    return LIMITS[field]
 
 
 def validate(item: dict, data) -> list:
@@ -89,7 +90,10 @@ def validate(item: dict, data) -> list:
             errs.append(f"{k} 超长：{w:g} 字，上限 {_limit(k)} 字")
         hits = [h for h in internal_ids(v) if not (k == "reply" and h == item.get("id"))]
         for h in hits:
-            errs.append(f"{k} 里有内部编号「{h}」：改成人话（票写它的标题，别写编号、路径）")
+            if k == "reply":
+                errs.append(f"reply 里有内部编号「{h}」：回法只用这一项的 {item.get('id')}（例如「{item.get('id')} 同意」），别写票号")
+            else:
+                errs.append(f"{k} 里有内部编号「{h}」：改成人话（票写它的标题，别写编号、路径）")
     return errs
 
 

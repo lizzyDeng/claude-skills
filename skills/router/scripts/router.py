@@ -3032,9 +3032,17 @@ def _card_item(text: str, n: int) -> str:
     return "\n".join(out)
 
 
+def _reply_hint(v) -> str:
+    """brief 的「你回」写法：看板原来的回法，票号换成这一项的 Qn（brief 里只许出现自己的 Qn）。"""
+    import board
+    if v["kind"] == "start":
+        return "「start 全部」/「start <要开的那几件，写标题>」"
+    say = board._say({**v, "ticket": v["id"]})
+    return "/".join(f"「{s.strip()}」" for s in say.split(" / "))
+
+
 def cmd_brief_context(a, env):
     """写 brief 要用的材料一次给齐（只读，不存盘）：这一项、票、原文里提到的别的票、卡的摘要、最近事件。"""
-    import board
     with env.locked():
         st = store.load_state(env.state_path)
     v = _queue_item_view(st, a.qid)
@@ -3058,7 +3066,8 @@ def cmd_brief_context(a, env):
     evs = events.read_all(env.home, v["ticket"])[-5:] if v.get("ticket") else []
     return {"ok": True,
             "item": {k: v.get(k) for k in ("id", "kind", "topic", "ticket", "summary", "basis")},
-            "required": list(briefs.required(v["kind"])), "say": board._say(v), "ticket": ticket,
+            "fields": dict(briefs.LIMITS), "required": list(briefs.required(v["kind"])), "say": _reply_hint(v),
+            "ticket": ticket,
             "mentioned": mentioned, "card": card, "events": [e.get("summary") for e in evs]}
 
 
