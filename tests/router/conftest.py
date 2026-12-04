@@ -166,3 +166,22 @@ def make_state(external=None, **tickets):
 @pytest.fixture
 def state_with():
     return make_state
+
+
+def brief_one(state, qid, **fields):
+    """测试用：给决定单的一项直接写一份 brief（绕过校验），指纹按现在的视图算 ⇒ 看板 / status 当它是有效的。"""
+    import board
+    import brief as briefs
+    import store
+    v = next(x for x in store.queue_view(state) if x["id"] == qid)
+    b = {"title": v["summary"], "problem": "x", "reply": board._say(v), **fields}
+    next(q for q in state["queue"] if q["id"] == qid)["brief"] = {**b, "at": "t", "basis": briefs.fingerprint(v)}
+    return state
+
+
+def brief_all(state):
+    """测试用：决定单里每个非冲突项都写上 brief（title = 原 summary、reply = 看板原来的回法）。"""
+    for q in list(state["queue"]):
+        if q["kind"] != "conflict":
+            brief_one(state, q["id"])
+    return state

@@ -104,6 +104,9 @@ h2{font-size:15px;color:var(--soft);font-weight:600;margin:26px 0 10px;letter-sp
 .funnel tr+tr td{border-top:1px solid var(--line)}
 .funnel .learned{margin:8px 0 0;padding-left:18px;font-size:13.5px;color:var(--soft)}
 .funnel small{color:var(--faint)}
+.decide .brief p{margin:2px 0;font-size:14px}
+.decide .brief span{color:var(--soft)}
+.pending{color:var(--faint);font-size:13px;margin:6px 2px 0}
 </style>
 </head>
 <body>
@@ -128,7 +131,7 @@ h2{font-size:15px;color:var(--soft);font-weight:600;margin:26px 0 10px;letter-sp
   &nbsp;·&nbsp; 轻名额（数据 / 脚本 / 文案）<span class="bar"><i class="on"></i><i></i></span>1/2
 </div>
 <h2>等你</h2>
-<div class="decide"><div class="row"><div class="what"><b>示例摘要</b><small>Q1 · 方向卡 · 挡 2 张 · 11-02 09:00</small></div><span class="say">T1 同意 / T1 改：… / T1 驳回：…</span></div></div>
+<div class="decide"><div class="row"><div class="what"><b>Q1 · 示例摘要</b><small>Q1 · 方向卡 · 挡 2 张 · 11-02 09:00</small><div class="brief"><p><span>问题：</span>x</p></div></div><span class="say">T1 同意 / T1 改：… / T1 驳回：…</span></div></div>
 <h2>全部 issue</h2>
 <div class="tabs" role="group" aria-label="筛选"><button aria-pressed="true" data-f="all">全部 3</button><button aria-pressed="false" data-f="you">等你 0</button><button aria-pressed="false" data-f="run">在跑 1</button><button aria-pressed="false" data-f="q">待 start / 排队 1</button><button aria-pressed="false" data-f="ok">已完成 1</button><button aria-pressed="false" data-f="off">暂缓 / 不派 0</button></div>
 <div id="list">

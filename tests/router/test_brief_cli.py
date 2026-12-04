@@ -125,3 +125,17 @@ def test_brief_context_is_read_only(proj):
     proj.out("brief-context", "Q1")
     assert (proj.home / "state.json").read_text() == before
     assert proj.run("brief-context", "Q9", check=False).returncode == 1
+
+
+# ---- status 文本 ----
+
+def test_status_text_renders_brief_and_marks_missing(proj):
+    s = _q(proj, "card")
+    s["queue"] += [{"id": "Q2", "ticket": "T1", "kind": "stuck", "summary": "卡住了", "created_at": "t", "notified_at": "t"},
+                   {"id": "Q3", "ticket": "T1", "kind": "conflict", "summary": "撞了", "created_at": "t", "notified_at": "t"}]
+    s["seq"]["queue"] = 3
+    _write_state(proj, s)
+    proj.out("brief", "Q1", "--from", _put(proj, CARD_OK))
+    txt = proj.run("status").stdout
+    assert "  Q1 · 确认方案：周报口径拆成三项" in txt and "  你回：「Q1 同意」" in txt
+    assert "  Q2 [待补背景] stuck：卡住了（挡 1 张）" in txt and "  Q3 [router 处理] conflict：撞了" in txt

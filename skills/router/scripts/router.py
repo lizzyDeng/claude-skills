@@ -3013,6 +3013,24 @@ def cmd_brief_context(a, env):
             "mentioned": mentioned, "card": card, "events": [e.get("summary") for e in evs]}
 
 
+def _queue_lines(queue) -> list:
+    """status 文本的决定单：有 brief 的照 brief 原文（项之间空一行）；没有的标「待补背景」；冲突项归 router。"""
+    lines = []
+    for q in queue:
+        if q["kind"] == "conflict":
+            lines.append(f"  {q['id']} [router 处理] conflict：{q['summary'][:60]}")
+        elif q.get("brief_text"):
+            if lines and lines[-1] != "":
+                lines.append("")
+            lines += [f"  {line}" for line in q["brief_text"].splitlines()]
+            lines.append("")
+        else:
+            lines.append(f"  {q['id']} [待补背景] {q['kind']}：{q['summary'][:60]}（挡 {q['blocks']} 张）")
+    while lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
 def cmd_status(a, env):
     with env.locked():
         st = store.load_state(env.state_path)
@@ -3036,7 +3054,7 @@ def cmd_status(a, env):
              f" · 最后一次巡检 {dmn['last_patrol_at'] or '—'}{'（超过 3 分钟）' if dmn['stale'] else ''}"
              f" · 没 ack 的事件 {unacked} 条",
              "决定单：" + ("" if queue else "（空）")]
-    lines += [f"  {q['id']} [{q['kind']}] {q['summary']}（挡 {q['blocks']} 张）" for q in queue]
+    lines += _queue_lines(queue)
     lines.append("票：")
     for tid in sorted(st["tickets"], key=lambda x: int(x[1:])):
         t = st["tickets"][tid]

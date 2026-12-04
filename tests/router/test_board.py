@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from conftest import make_state
+from conftest import brief_all, brief_one, make_state  # noqa: F401
 
 from board import render
 
@@ -27,6 +27,7 @@ def test_board_escapes_html_and_sorts_queue_by_blocks():
                     T5=("queued", [], {"blocked_by": ["T2"]}))
     st["queue"] = [{"id": "Q1", "ticket": "T1", "kind": "card", "summary": "少挡的", "blocks": 0, "created_at": "t"},
                    {"id": "Q2", "ticket": "T2", "kind": "card", "summary": "多挡的 <b>", "blocks": 4, "created_at": "t"}]
+    brief_all(st)
     html = render(st, [], {}, NOW)
     assert "<script>alert(1)</script>" not in html and "&lt;script&gt;" in html
     assert html.index("多挡的 &lt;b&gt;") < html.index("少挡的")
@@ -86,6 +87,7 @@ def test_board_banners_and_say_for_new_topics():
         {"id": "Q2", "ticket": "T2", "kind": "stuck", "topic": "retarget", "summary": "改回失败", "created_at": "t"},
         {"id": "Q3", "ticket": "T3", "kind": "stuck", "topic": "dispatch", "summary": "派发失败", "created_at": "t"},
         {"id": "Q4", "ticket": None, "kind": "stuck", "topic": "base", "summary": "staging 指向 ffffffffffff", "created_at": "t"}]
+    brief_all(st)
     html = render(st, [], {}, NOW)
     for say in ("T1 核对过了", "T1 不满意：", "Q2 改好了", "Q3 重派", "Q4 好了"):
         assert say in html, say
@@ -125,6 +127,7 @@ def test_board_shows_postlaunch_next_check_last_result_and_item():
     st = make_state(T1=("postlaunch", ["a"], {"postlaunch": pl1, "worker": {"session_id": "sid-1", "worktree": "/wt/t1"}}),
                     T2=("done", ["b"], {"postlaunch": pl2}))
     st["queue"] = [{"id": "Q1", "ticket": "T1", "kind": "postlaunch", "summary": "T1 上线验收 T+1 没入口", "created_at": "t"}]
+    brief_all(st)
     html = render(st, [], {}, NOW)
     g, card = _card_of(html, "T1")
     assert g != "ok"                                                     # 没验收完不算「已完成」
@@ -183,6 +186,8 @@ def test_queue_row_shows_impact_for_business():
                     "created_at": "t", "proposal": "P1"}]
     st["proposals"] = {"P1": {"id": "P1", "title": "提议<题>", "segment": "提议人群",
                               "impact": {"size": 0.7, "gap": 0.6, "confidence": "high"}}}
+    brief_one(st, "Q1", title="提议结束：示例业务票")        # 「等你」的标题来自 brief
+    brief_one(st, "Q2", title="提议<题>")
     html = render(st, [], {}, NOW)
     assert html.count(" · 影响 0.42 · ") == 2
     assert "提议结束：示例业务票" in html
@@ -192,6 +197,7 @@ def test_queue_row_shows_impact_for_business():
 def test_queue_row_legacy_keeps_blocks():
     st = make_state(T1=("executing", ["a"]))
     st["queue"] = [{"id": "Q1", "ticket": "T1", "kind": "card", "summary": "s", "blocks": 1, "created_at": "t"}]
+    brief_all(st)
     html = render(st, [], {}, NOW)
     assert "挡 1 张" in html and "影响" not in html
 
@@ -218,4 +224,30 @@ def _legacy_state():
 
 def test_legacy_card_unchanged():
     expected = (Path(__file__).parent / "fixtures" / "board_legacy_expected.html").read_text()
-    assert render(_legacy_state(), [], {}, NOW) == expected
+    assert render(brief_all(_legacy_state()), [], {}, NOW) == expected
+
+
+# ---- 决策摘要（brief）：「等你」只放有 brief 的项 ----
+
+def _qi(qid, ticket, kind, summary):
+    return {"id": qid, "ticket": ticket, "kind": kind, "summary": summary, "created_at": "t"}
+
+
+def test_board_shows_only_briefed_items_under_waiting():
+    st = make_state(T1=("await_card", ["a"]), T2=("queued", ["b"]))
+    st["queue"] = [_qi("Q1", "T1", "card", "卡一"), _qi("Q2", "T2", "stuck", "卡二"), _qi("Q3", "T2", "conflict", "撞了")]
+    brief_one(st, "Q1", title="确认方案：卡一", reply="「Q1 同意」")
+    html = render(st, [], {}, NOW)
+    wait = html[html.index("<h2>等你</h2>"):html.index("<h2>全部 issue</h2>")]
+    assert "Q1 · 确认方案：卡一" in wait and "「Q1 同意」" in wait
+    assert "卡二" not in wait and "撞了" not in wait
+    assert "router 正在补背景：1 项" in wait and "router 在处理：1 项" in wait
+    assert '<b>1</b><span>等你</span>' in html
+
+
+def test_board_escapes_brief_text():
+    st = make_state(T1=("await_card", ["a"]))
+    st["queue"] = [_qi("Q1", "T1", "card", "卡一")]
+    brief_one(st, "Q1", title="<script>x</script>", problem="<b>粗</b>")
+    html = render(st, [], {}, NOW)
+    assert "<script>x</script>" not in html and "&lt;script&gt;x&lt;/script&gt;" in html and "&lt;b&gt;粗" in html

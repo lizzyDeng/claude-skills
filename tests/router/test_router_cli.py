@@ -128,7 +128,7 @@ def test_draft_creates_tickets_without_touching_github(proj):
     assert [(q["kind"], q["summary"]) for q in s["queue"]] == [("start", "派发单已备好（2 张）")]
     assert proj.gh() == [] and proj.claude() == []
     assert "notify" not in out and s["queue"][0]["notified_at"] is None     # R4：draft 不直发，下一轮 tick 推 Lark
-    assert "派发单已备好（2 张）" in (proj.home / "board.html").read_text()
+    assert "router 正在补背景：1 项" in (proj.home / "board.html").read_text()   # 没写 brief 的项不进「等你」
 
 
 def test_draft_same_batch_twice_refuses_without_replace(proj):
