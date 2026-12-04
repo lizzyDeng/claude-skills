@@ -1819,6 +1819,9 @@ def cmd_submit_card(a, env):
     card = Path(a.card)
     if not card.exists():
         raise Fail(f"方向卡不存在：{card}")
+    if not re.search(r"^##\s*给用户的摘要", card.read_text(encoding="utf-8"), re.M):
+        raise Fail(f"方向卡缺「## 给用户的摘要」一节（五行：问题 / 解决什么 / 方案要点 / 代价 / 要用户定什么）：{card}。"
+                   f"router.py tell {a.ticket} \"<补这一节>\" --resume 叫 worker 补")
     with env.state() as st:
         t = env.ticket(st, a.ticket)
         if t["status"] != store.KICKOFF:

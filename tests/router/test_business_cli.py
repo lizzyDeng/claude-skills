@@ -1,6 +1,6 @@
 import json
 
-from conftest import FIX
+from conftest import CARD_SUMMARY, FIX
 from test_router_cli import proj, push_main, seed, wait_until  # noqa: F401  (proj 是 fixture)
 
 
@@ -467,7 +467,7 @@ def test_released_business_rejected_writes_no_release_file(proj):
     assert not (proj.tmp / "daily" / "state" / "releases.json").exists()
 
 
-_CARD = "## 方向卡\n**3. 方案方向**\n- 改一处\n**4. 为什么不选另一种做法**\ny\n"
+_CARD = "## 方向卡\n**3. 方案方向**\n- 改一处\n**4. 为什么不选另一种做法**\ny\n" + CARD_SUMMARY
 
 
 def _card(proj):

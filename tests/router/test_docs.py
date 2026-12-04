@@ -494,3 +494,14 @@ def test_analyst_weekly_looks_at_the_screen_before_first_message_and_needs_absol
     assert "第一句话之前" in sec and "看不到" in sec                              # 没开口就走的人读对话看不到
     assert "实物" in sec and "截图" in sec and "外部" in sec and "对照" in sec
     assert "比不出差别" in sec and "整体水平未判" in sec                            # 只比了相对差别要写明
+
+
+def test_worker_doc_card_has_user_summary_before_self_check():
+    text = (SKILL / "worker.md").read_text(encoding="utf-8")
+    sec = _section(text, "方向卡模板")
+    line = next(l for l in sec.splitlines() if "`## 给用户的摘要`" in l)
+    assert "`## 交卡前自查` 之前" in line                          # 位置：在自查之前
+    tail = sec[sec.index("`## 给用户的摘要`"):]
+    for k in ("问题", "解决什么", "方案要点", "代价", "要用户定什么"):
+        assert k in tail, k
+    assert "submit-card" in tail and "票号" in tail
