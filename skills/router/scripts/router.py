@@ -20,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import analyst  # noqa: E402
+import brief as briefs  # noqa: E402
 import discover  # noqa: E402
 import events  # noqa: E402
 import github  # noqa: E402
@@ -33,7 +34,8 @@ RESUME_KINDS = {"card", "spend", "direction", "stuck", "conflict"}
 ROUTER_ONLY = {"draft", "add", "start", "answer", "submit-card", "decide", "revoke", "tell", "stop", "takeover",
                "handback", "prioritize", "walkthrough-done", "prod-batch", "released", "postlaunch-result", "surfaces",
                "ack-slow", "review-pack", "review-canary", "propose", "verdict", "apply-daily", "analyst", "maint", "impact",
-               "redirect", "close", "absorb", "migrate-apply", "merge", "walls", "daemon", "feed", "ack"}
+               "redirect", "close", "absorb", "migrate-apply", "merge", "walls", "daemon", "feed", "ack",
+               "brief", "brief-context"}
 # answer --as-router 只收这几类、且只收票级授权的业务票：方向卡（card）、花钱 / 撤不回 / 发商店包（spend）、判真、关票、
 # 有害 / 退回（harm、return）都归用户；方向项里问「要下一个方向吗」（next）和「核心假设被推翻」（assumption）也归用户（v2.1 第 1 条）
 AS_ROUTER_KINDS = {"direction", "stuck", "conflict"}
@@ -132,7 +134,7 @@ def render_board(env, st) -> None:
     board.write(env.home / "board.html",
                 board.render(st, store.recent_decisions(env.decisions),
                              {tid: events.read_all(env.home, tid)[-5:] for tid in st["tickets"]},
-                             env.ctx.now()))
+                             env.ctx.now(), learned=analyst.recent_learned(env.home, 3)))
 
 
 def dispatch(env, st, run=None):
@@ -538,8 +540,8 @@ def _check_as_router(st, q, reject) -> None:
     if reject:
         raise Fail("--as-router 不能和 --reject 一起用")
     t = st["tickets"].get(q["ticket"] or "")
-    if q["kind"] == "conflict" and t and store.ticket_kind(t) == "maint":
-        return                                       # 维护票的代码面冲突项 router 也能回（v2.1 补充 B）
+    if q["kind"] == "conflict":
+        return                                       # 代码面冲突一律归 router，不看票的类型（老票、维护票、业务票）
     if not t or not store.router_owned(t):
         raise Fail(f"{q['id']} 不是票级授权的业务票的项：只能由用户回（去掉 --as-router，照用户原话答）")
     if q["kind"] not in AS_ROUTER_KINDS:
@@ -547,6 +549,46 @@ def _check_as_router(st, q, reject) -> None:
     if q.get("topic") in USER_TOPICS:
         raise Fail(f"{q['id']} 问的是方向（{q['topic']}）：方向归用户定，router 不能代答。要出新方向卡交用户："
                    f"router.py redirect {q['ticket']} --new-card；用户给了方向：照原话 answer（不加 --as-router）")
+
+
+_EXT_SUMMARY = re.compile(r"^外部 session (\S+) 改了 (T\d+) 锁着的代码面 (\S+)")
+
+
+def _external_conflict(st, q):
+    """外部 session 撞锁的冲突项 → (worktree 名, 冲突 key 或 None)；别的项 → None。
+    新项带 external / conflict_key；老项（没有这两个字段）按 summary 认，key 到 conflicts_reported 里找。"""
+    if q["kind"] != "conflict":
+        return None
+    if q.get("external"):
+        return q["external"], q.get("conflict_key")
+    m = _EXT_SUMMARY.match(q.get("summary") or "")
+    if not m:
+        return None
+    name, tid, surf = m.groups()
+    if re.fullmatch(r"router-T\d+", name):          # v2.1 之前误报的 router 自己的 worktree：不是用户的 session
+        return None
+    for k in st.get("conflicts_reported") or []:
+        parts = k.rsplit("|", 2)
+        if len(parts) == 3 and Path(parts[0]).name == name and parts[1:] == [surf, tid]:
+            return name, k
+    return name, None
+
+
+def _take_notice(env, st, q, as_router, notice) -> None:
+    """router 代答外部 session 撞锁的冲突项必须带一行知会（给用户看，不用回）；别的项不收 --notice。Fail 不存盘。"""
+    ext = _external_conflict(st, q)
+    if notice is not None and not (as_router and ext):
+        raise Fail("--notice 只用于 router 代答（--as-router）外部 session 撞锁的冲突项")
+    if not (as_router and ext):
+        return
+    if notice is None:
+        raise Fail(f"{q['id']} 是外部 session（{ext[0]}）撞锁：要带 --notice \"<一行：哪个 session、哪块代码、"
+                   "和哪件事撞了、你怎么处理的>\"，这一行会给用户看")
+    errs = briefs.check_notice(notice, ext[0])
+    if errs:
+        raise Fail("知会不合格：" + "；".join(errs), errors=errs)
+    st.setdefault("notices", []).append({"qid": q["id"], "key": ext[1], "worktree": ext[0], "text": notice,
+                                         "at": env.now()})
 
 
 def _conflict_resumable(t) -> bool:
@@ -571,6 +613,7 @@ def cmd_answer(a, env):
             raise Fail(f"--go 只用于整批 prod 项（放行整批上 prod）；{q['id']} 是 {q['kind']} 项：去掉 --go，照原话回答")
         if as_router:
             _check_as_router(st, q, a.reject)
+        _take_notice(env, st, q, as_router, getattr(a, "notice", None))
         if q["kind"] in ("verify_problem", "close"):      # 格式不对 ⇒ Fail，不存盘：项留在决定单里
             return _answer_business(env, st, q, a.text)
         said = " ".join(a.text.splitlines())
@@ -1256,7 +1299,7 @@ NEW_CARD_REFUSE = ("换方向归用户定（v2.1）：router 不能自己定方�
                    "用户给了方向：router.py redirect {t} \"<原话>\" --as-user")
 
 
-def _redirect_core(env, st, tid, text, who, record_answer=True) -> dict:
+def _redirect_core(env, st, tid, text, who, record_answer=True, overlap=False) -> dict:
     """业务票换方向（redirect 和回答「要下一个方向吗」项共用）：话写进收件箱、票回 queued，调度器派新 worker
     （读收件箱和尝试记录，出新方向卡，卡交用户确认）。不在原 worker 上 resume。清掉这张票的 harm / return / requeue / next 项。
     只看有没有在途尝试（已派、没 released，或上线了还没判完），不看上一次判了什么（终审 #3）。
@@ -1278,16 +1321,25 @@ def _redirect_core(env, st, tid, text, who, record_answer=True) -> dict:
     verdict = (last or {}).get("verdict")
     waiting = next((a for a in t.get("attempts") or [] if not a.get("historical")
                     and a.get("verdict") in (None, "pending_sample")), None)     # 并票后可能不止一次在等判定
-    if last is None or waiting is not None:
+    if overlap and who != "user":
+        raise Fail("--overlap 只配 --as-user：提前开下一个方向只能由用户定")
+    if last is None or (waiting is not None and not overlap):
         w = waiting or last or {}
-        raise Fail(f"{tid} 有在途尝试：尝试 {w.get('n', '?')} 还在等 daily 判定（{w.get('verdict') or '待判'}），判完再换方向")
+        raise Fail(f"{tid} 有在途尝试：尝试 {w.get('n', '?')} 还在等 daily 判定（{w.get('verdict') or '待判'}），判完再换方向"
+                   "（用户原话明确要提前开下一个方向：加 --overlap，那次尝试照常等判定）")
     pending_return = [q["id"] for q in st["queue"] if q.get("ticket") == tid and q["kind"] == "return"]
     if pending_return and who != "user":
         raise Fail(f"{tid} 已退回用户（{'、'.join(pending_return)} 还没回）：下一步由用户定（换方向 / 重新定义问题 / 关），"
                    "他给了方向用 --as-user 记他的原话（router 不能出新卡绕过）")
     returned = t.get("waiting_for") == RETURN_WAIT or bool(pending_return)
+    early = (f"尝试 {waiting['n']} 还在等判定（开关照开、daily 照判），用户定提前开下一个方向；"
+             if overlap and waiting is not None else "")
+    if overlap:                                       # 记下哪几次是被提前开下一个方向盖住的：released 不再被它们挡，
+        for x in t.get("attempts") or []:             # 下一次上线后它们的读数窗截止，daily 按已有样本判（store.superseded）
+            if not x.get("historical") and x.get("verdict") in (None, "pending_sample"):
+                x.setdefault("overlap_at", env.now())
     if who == "user":
-        msg = (f"换方向（尝试 {last['n']} 判定 {verdict}）。{USER_LABEL}：{text}。"
+        msg = (f"{early}换方向（尝试 {last['n']} 判定 {verdict or '待判'}）。{USER_LABEL}：{text}。"
                "先读尝试记录和没拆的墙，再从第 1 段照这个方向写新方向卡（卡交用户确认）。")
     else:
         msg = (f"出新方向卡（尝试 {last['n']} 判定 {verdict}）。router 没定方向：方向由你照没拆的墙和已试方向提，"
@@ -1304,7 +1356,8 @@ def _redirect_core(env, st, tid, text, who, record_answer=True) -> dict:
     did = store.append_decision(
         env.decisions, st, tid, f"换方向：{text}" if who == "user" else "出新方向卡交用户（router 不定方向）",
         "用户定的方向（原话见 answers.md）" if who == "user" else "v2.1：方向一律用户定，新方向卡交用户确认",
-        f"尝试 {last['n']} 判定 {verdict}" + ("；连续没用已退回用户" if returned else ""), env.now())
+        f"尝试 {last['n']} 判定 {verdict or '待判'}" + ("；连续没用已退回用户" if returned else "")
+        + (f"；{early.rstrip('；')}" if early else ""), env.now())
     return {"ok": True, "ticket": tid, "status": store.QUEUED, "cleared": cleared, "decision": did}
 
 
@@ -1318,8 +1371,10 @@ def cmd_redirect(a, env):
         raise Fail("--new-card 不带方向：方向由新 worker 提、用户在方向卡上确认（router 不定方向）")
     if a.as_user and not text:
         raise Fail("--as-user 要写用户定的方向（原话，逐字）")
+    if a.overlap and not a.as_user:
+        raise Fail("--overlap 只配 --as-user：提前开下一个方向只能由用户定")
     with env.state() as st:
-        return _redirect_core(env, st, a.ticket, text, "user" if a.as_user else "new_card")
+        return _redirect_core(env, st, a.ticket, text, "user" if a.as_user else "new_card", overlap=a.overlap)
 
 
 def _offer_next(env, st, tid, why):
@@ -1764,6 +1819,9 @@ def cmd_submit_card(a, env):
     card = Path(a.card)
     if not card.exists():
         raise Fail(f"方向卡不存在：{card}")
+    if not re.search(r"^##\s*给用户的摘要", card.read_text(encoding="utf-8"), re.M):
+        raise Fail(f"方向卡缺「## 给用户的摘要」一节（五行：问题 / 解决什么 / 方案要点 / 代价 / 要用户定什么）：{card}。"
+                   f"router.py tell {a.ticket} \"<补这一节>\" --resume 叫 worker 补")
     with env.state() as st:
         t = env.ticket(st, a.ticket)
         if t["status"] != store.KICKOFF:
@@ -2231,9 +2289,14 @@ def _prod_item(env, st, check=None):
     waiting = sorted((tid for tid, t in tk.items() if t["status"] == store.AWAIT_PROD), key=num)
     ready = [tid for tid in waiting if not store.router_owned(tk[tid])]
     if not _needs_batch(st):
-        st["queue"] = [q for q in st["queue"] if q["kind"] != "prod"]
+        summary = f"上 prod：{' '.join(ready)}"
+        keep = next((q for q in st["queue"] if q["kind"] == "prod" and not q.get("batch") and q["summary"] == summary),
+                    None) if ready else None          # 待上的票没变：保留原项和 Qn（brief 跟着项走）
+        st["queue"] = [q for q in st["queue"] if q["kind"] != "prod" or q is keep]
+        if keep is not None:
+            return keep["id"], ready, [], None, None
         if ready:
-            return store.push_queue(st, None, "prod", f"上 prod：{' '.join(ready)}", env.now()), ready, [], None, None
+            return store.push_queue(st, None, "prod", summary, env.now()), ready, [], None, None
         return None, [], [], None, None
     members = [tid for tid, t in tk.items() if store.staging_pending(t)]
     tids = sorted(set(members) | set(waiting), key=num)
@@ -2354,8 +2417,9 @@ def cmd_released(a, env):
             if not (a.rollback or "").strip():
                 raise Fail(f"{tid} 是业务票：released 必须带 --rollback \"<撤回办法>\"")
             if any(x.get("verdict") in (None, "pending_sample") for x in st["tickets"][tid]["attempts"]
-                   if not x.get("historical")):
-                raise Fail(f"{tid} 上一次尝试还没判（判定为空或待样本）：先 verdict，再 released")
+                   if not x.get("historical") and not x.get("overlap_at")):   # 用户提前开了下一个方向的那次不挡（redirect --overlap）
+                raise Fail(f"{tid} 上一次尝试还没判（判定为空或待样本）：先 verdict，再 released"
+                           "（用户原话明确要提前开下一个方向的，换方向时加 --overlap）")
         entry = None
         if any(m != "skip" for m in mode.values()):                     # 只剩关前已撤回的票：没有东西算这次上线
             lines = json.loads(rel.read_text(encoding="utf-8")) if rel.exists() else []
@@ -2431,7 +2495,8 @@ _VERDICT_BUSY = {store.DRAFT, store.HOLD, store.QUEUED, store.KICKOFF, store.AWA
                  store.VERIFYING, store.MERGED, store.AWAIT_CHECK, store.AWAIT_PROD}
 
 
-def _verdict_core(env, st, tid, n, verdict, *, touched, hit_wall, continued, note, new_wall=None) -> list:
+def _verdict_core(env, st, tid, n, verdict, *, touched, hit_wall, continued, note, new_wall=None,
+                  experience=None, readable=None) -> list:
     t = env.ticket(st, tid)
     if store.ticket_kind(t) != "business":
         raise Fail(f"{tid} 不是业务票，没有尝试判定")
@@ -2442,7 +2507,8 @@ def _verdict_core(env, st, tid, n, verdict, *, touched, hit_wall, continued, not
         raise Fail(f"{tid} 尝试 {n} 已有最终判定（{old['verdict']}），不许重判")
     try:
         actions = store.record_verdict(st, tid, n, verdict, env.now(), touched=touched, hit_wall=hit_wall,
-                                       continued=continued, note=note, new_wall=new_wall)["actions"]
+                                       continued=continued, note=note, new_wall=new_wall,
+                                       experience=experience, readable=readable)["actions"]
     except ValueError as e:
         raise Fail(str(e))
     att = next(x for x in t["attempts"] if x.get("n") == n)
@@ -2546,24 +2612,42 @@ def _follow_up(env, st, tid, t, text) -> None:
 
 def cmd_verdict(a, env):
     guard = _guard(env)
-    if _leaks(guard, a.note, a.new_wall):
-        raise Fail("note / new-wall 里有 uid / 用户原话，拒收", hits=_leaks(guard, a.note, a.new_wall))
+    if _leaks(guard, a.note, a.new_wall, a.experience, a.readable):
+        raise Fail("note / new-wall / experience / readable 里有 uid / 用户原话，拒收",
+                   hits=_leaks(guard, a.note, a.new_wall, a.experience, a.readable))
     with env.state() as st:
         actions = _verdict_core(env, st, a.ticket, a.attempt, a.verdict, touched=a.touched, hit_wall=a.hit_wall,
-                                continued=a.continued, note=a.note, new_wall=a.new_wall)
+                                continued=a.continued, note=a.note, new_wall=a.new_wall,
+                                experience=a.experience, readable=a.readable)
     return {"ok": True, "actions": actions}
 
 
-def apply_daily(env, st, data) -> dict:
-    """daily 的判定 / 新墙逐条落（调用方持锁、负责存盘）。每条独立：非法 / 泄漏 / 找不到票 → errors，不拖垮其余。"""
+def _check_funnel(f) -> None:
+    """daily 的 funnel：{"window", "stages": [{"stage", "this_week": {"n", "pct"}, "last_week": {…}}]}；阶段照 brief。"""
+    if not isinstance(f, dict) or not isinstance(f.get("stages"), list) or not f["stages"]:
+        raise Fail("funnel 要是对象，stages 是非空列表")
+    for i, x in enumerate(f["stages"]):
+        if not isinstance(x, dict) or not str(x.get("stage") or "").strip():
+            raise Fail(f"funnel.stages[{i}] 要有 stage（阶段名）")
+        for k in ("this_week", "last_week"):
+            if x.get(k) is not None and not isinstance(x[k], dict):
+                raise Fail(f"funnel.stages[{i}].{k} 要是 {{n, pct}} 对象")
+
+
+def apply_daily(env, st, data, run=None) -> dict:
+    """daily 的判定 / 新墙逐条落（调用方持锁、负责存盘）。每条独立：非法 / 泄漏 / 找不到票 → errors，不拖垮其余。
+    判定上的 experience / readable 记到那次尝试上（缺了照收）；experience 过不了防泄漏闸只丢 experience，判定照落。
+    顶层的 funnel（漏斗读数）存到 state 的 analyst.funnel（带 run、at）；没有就不动。"""
     guard = _guard(env)
     applied, errors, offered = [], [], []
 
     def one(kind, i, item, fn):
         snap = copy.deepcopy(st)
         try:
-            fn()
+            dropped = fn()                            # 返回 (字段名, 原因) = 这条落了，只丢了这个字段：也报一条
             applied.append({"kind": kind, "index": i, "ticket": item.get("ticket")})
+            if dropped:
+                errors.append({"kind": dropped[0], "index": i, "ticket": item.get("ticket"), "error": dropped[1]})
         except Exception as e:  # noqa: BLE001 — 单条失败：回滚这条的改动，记错，继续
             st.clear(); st.update(snap)
             errors.append({"kind": kind, "index": i, "ticket": item.get("ticket") if isinstance(item, dict) else None,
@@ -2576,8 +2660,18 @@ def apply_daily(env, st, data) -> dict:
         hits = _leaks(guard, v.get("note"), v.get("new_wall"))
         if hits:
             raise Fail(f"泄漏闸命中：{hits}")
+        exp, readable = v.get("experience"), v.get("readable")
+        exp = str(exp).strip() if isinstance(exp, str) and exp.strip() else None
+        readable = readable if isinstance(readable, (dict, str)) and readable else None
+        dropped = _leaks(guard, exp, json.dumps(readable, ensure_ascii=False) if readable is not None else None)
+        if dropped:                                   # 描述性字段：丢掉这两项，判定照落（有害的撤回不能被它挡住）
+            exp = readable = None
         _verdict_core(env, st, v["ticket"], v["attempt"], v["verdict"], touched=v["touched"], hit_wall=v["hit_wall"],
-                      continued=v["continued"], note=v.get("note", ""), new_wall=v.get("new_wall"))
+                      continued=v["continued"], note=v.get("note", ""), new_wall=v.get("new_wall"),
+                      experience=exp, readable=readable)
+        if dropped:
+            return "experience", f"experience / readable 过不了防泄漏闸，只丢这两项（判定已落）：{dropped}"
+        return None
 
     def do_wall(w):
         hits = _leaks(guard, w.get("text"))
@@ -2588,10 +2682,20 @@ def apply_daily(env, st, data) -> dict:
             raise Fail(f"{w['ticket']} 不是业务票或墙文本为空")
         offered.append(_add_wall(env, st, w["ticket"], w["text"], "daily")[1])
 
+    def do_funnel(f):
+        _check_funnel(f)
+        hits = _leaks(guard, json.dumps(f, ensure_ascii=False))
+        if hits:
+            raise Fail(f"泄漏闸命中：{hits}")
+        st.setdefault("analyst", {})["funnel"] = {"window": f.get("window"), "stages": f["stages"],
+                                                  "run": run, "at": env.now()}
+
     for i, v in enumerate(data.get("verdicts", [])):
         one("verdict", i, v, lambda v=v: do_verdict(v))
     for i, w in enumerate(data.get("walls", [])):
         one("wall", i, w, lambda w=w: do_wall(w))
+    if data.get("funnel") is not None:
+        one("funnel", 0, {}, lambda: do_funnel(data["funnel"]))
     return {"ok": True, "applied": applied, "errors": errors, "notes": data.get("notes", ""),
             "next_items": [q for q in offered if q and store.in_queue(st, q)]}
 
@@ -2604,7 +2708,76 @@ def cmd_apply_daily(a, env):
     if not isinstance(data, dict):
         raise Fail("apply-daily 的输入顶层必须是对象")
     with env.state() as st:
-        return apply_daily(env, st, data)
+        return apply_daily(env, st, data, run=Path(a.source).stem)
+
+
+def _check_play(env, st, run, data) -> None:
+    """play 产出整份校验，一条不合规就整份拒（不改 st）：
+    - hypotheses 最多 3 条、字段齐；prior_refuted 里的尝试都在，其中被判「否定的是玩法」的，这条必须写 new_evidence；
+    - refuted_review 覆盖起跑时定下的 must_review（逐条：ref、killed = mechanism | play、lesson），只复盘否定的判定；
+    - 起跑时有连续否定（streaks）⇒ escalate 必须是一句话；learned 是字符串列表；整份过防泄漏闸。"""
+    for k in ("plays_observed", "hypotheses", "refuted_review", "learned"):
+        if k not in data:
+            raise Fail(f"play 产出缺 {k}")
+    hyps, review, learned, esc = data["hypotheses"], data["refuted_review"], data["learned"], data.get("escalate")
+    if not isinstance(hyps, list) or len(hyps) > analyst.MAX_HYPOTHESES:
+        raise Fail(f"hypotheses 要是列表、最多 {analyst.MAX_HYPOTHESES} 条")
+    if not isinstance(review, list) or not isinstance(learned, list) or not all(isinstance(x, str) for x in learned):
+        raise Fail("refuted_review 要是列表，learned 要是字符串列表")
+    if esc is not None and not (isinstance(esc, str) and esc.strip()):
+        raise Fail("escalate 要么 null，要么一句交用户的话")
+    killed = {}
+    for i, r in enumerate(review):
+        hit = analyst.find_attempt(st, r.get("ref")) if isinstance(r, dict) else None
+        if hit is None:
+            raise Fail(f"refuted_review[{i}] 的 ref 不是已有业务票的尝试（写成「T<n> a<k>」）：{r!r}"[:300])
+        if hit[2].get("verdict") not in analyst.NEGATIVE:
+            raise Fail(f"refuted_review[{i}]：{r['ref']} 判的是 {hit[2].get('verdict')}，不是否定，不用复盘")
+        if r.get("killed") not in analyst.KILLED or not str(r.get("lesson") or "").strip():
+            raise Fail(f"refuted_review[{i}]（{r['ref']}）：killed 只能是 mechanism / play，lesson 不能空")
+        killed[analyst.attempt_ref(hit[0], hit[2])] = r["killed"]
+    missing = [ref for ref in run.get("must_review") or [] if ref not in killed]
+    if missing:
+        raise Fail(f"refuted_review 漏了上次 play 以来判了否定的尝试：{'、'.join(missing)}")
+    if run.get("streaks") and esc is None:
+        raise Fail("指标连续 {} 次否定（{}）：escalate 必须填，改成重审前提".format(
+            analyst.STREAK_AT, "；".join(f"{x['metric']}：{'、'.join(x['refs'])}" for x in run["streaks"])))
+    for i, h in enumerate(hyps):
+        if not isinstance(h, dict):
+            raise Fail(f"hypotheses[{i}] 不是对象")
+        lack = [k for k in analyst.HYPO_KEYS if k not in h]
+        if lack:
+            raise Fail(f"hypotheses[{i}]（{h.get('key')}）缺 {'、'.join(lack)}")
+        tk = st["tickets"].get(h["ticket"]) if h["ticket"] is not None else None
+        if h["ticket"] is not None and (tk is None or store.ticket_kind(tk) != "business" or tk.get("merged_into")):
+            raise Fail(f"hypotheses[{i}]（{h['key']}）ticket {h['ticket']!r} 不是已开的业务票（没有对应票写 null）")
+        prior = h["prior_refuted"]
+        if not isinstance(prior, list):
+            raise Fail(f"hypotheses[{i}]（{h['key']}）prior_refuted 要是尝试列表（「T<n> a<k>」），没有写 []")
+        dead = []
+        for ref in prior:
+            hit = analyst.find_attempt(st, ref)
+            if hit is None:
+                raise Fail(f"hypotheses[{i}]（{h['key']}）prior_refuted 里的 {ref!r} 不是已有业务票的尝试")
+            ref = analyst.attempt_ref(hit[0], hit[2])
+            if killed.get(ref, (hit[2].get("refuted") or {}).get("killed")) == "play":
+                dead.append(ref)
+        if dead and not str(h.get("new_evidence") or "").strip():
+            raise Fail(f"hypotheses[{i}]（{h['key']}）重提了被否定的玩法（{'、'.join(dead)}）：没有新证据不许再提，"
+                       "再提要写 new_evidence")
+    _refuse_leaks(env, (data,))
+
+
+def play_apply(env, st, rid, data) -> dict:
+    """play 的产出（调用方持锁、负责存盘）：整份校验，过了只把复盘结论记到对应尝试上（refuted：killed / lesson / run / at），
+    别的一概不落——假设由 router 交用户挑。→ 摘要（几条假设、复盘了几条、有没有 escalate）。"""
+    run = st["analyst"]["runs"][rid]
+    _check_play(env, st, run, data)
+    for r in data["refuted_review"]:
+        _, _, a = analyst.find_attempt(st, r["ref"])
+        a["refuted"] = {"killed": r["killed"], "lesson": str(r["lesson"]).strip(), "run": rid, "at": env.now()}
+    return {"hypotheses": len(data["hypotheses"]), "reviewed": len(data["refuted_review"]),
+            "escalate": bool(data.get("escalate"))}
 
 
 def _day(s, name):
@@ -2815,6 +2988,107 @@ def _status_tickets(st) -> dict:
     return out
 
 
+def _queue_item_view(st, qid) -> dict:
+    v = next((x for x in store.queue_view(st) if x["id"] == qid), None)
+    if v is None:
+        raise Fail(f"决定单里没有 {qid}")
+    return v
+
+
+def cmd_brief(a, env):
+    """router 写给用户的决策摘要：校验过才存进这一项（再写一次就覆盖），返回渲染好的文本，交给用户的就是它。"""
+    try:
+        data = json.loads(Path(a.source).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise Fail(f"读不了 brief 文件 {a.source}：{e}")
+    with env.state() as st:
+        v = _queue_item_view(st, a.qid)
+        errs = briefs.validate(v, data)
+        if errs:
+            raise Fail("brief 不合格：" + "；".join(errs), errors=errs)
+        q = next(x for x in st["queue"] if x["id"] == a.qid)
+        q["brief"] = {**{k: data[k] for k in briefs.FIELDS if k in data}, "at": env.now(), "basis": v["basis"]}
+        text = briefs.render(v, q["brief"], store._card_path(st, q))      # 存盘后 env.state 会重画看板
+    return {"ok": True, "qid": a.qid, "text": text}
+
+
+def _card_section(text: str, head: str):
+    m = re.search(r"^##\s*" + re.escape(head) + r"[^\n]*\n(.*?)(?=^##\s|\Z)", text, re.S | re.M)
+    return m.group(1).strip() if m else None
+
+
+def _card_item(text: str, n: int) -> str:
+    """卡里第 n 项（以「n.」或「**n.」开头的那段），到下一个编号项或下一节为止。"""
+    out, take = [], False
+    for line in text.splitlines():
+        bare = line.strip().strip("*#").strip()
+        if take and (re.match(r"^\d+[\.\、]", bare) or line.startswith("#")):
+            break
+        if take and line.strip():
+            out.append(line.strip())
+        if re.match(rf"^{n}[\.\、]", bare):
+            take = True
+            out.append(line.strip())                  # 标题行本身常带着内容（「7. 代码面：…，半天」）
+    return "\n".join(out)
+
+
+def _reply_hint(v) -> str:
+    """brief 的「你回」写法：看板原来的回法，票号换成这一项的 Qn（brief 里只许出现自己的 Qn）。"""
+    import board
+    if v["kind"] == "start":
+        return "「start 全部」/「start <要开的那几件，写标题>」"
+    say = board._say({**v, "ticket": v["id"]})
+    return "/".join(f"「{s.strip()}」" for s in say.split(" / "))
+
+
+def cmd_brief_context(a, env):
+    """写 brief 要用的材料一次给齐（只读，不存盘）：这一项、票、原文里提到的别的票、卡的摘要、最近事件。"""
+    with env.locked():
+        st = store.load_state(env.state_path)
+    v = _queue_item_view(st, a.qid)
+    tk = st["tickets"]
+    t = tk.get(v.get("ticket") or "")
+    ticket = None if t is None else {
+        "title": t.get("title"), "kind": store.ticket_kind(t), "status": t.get("status"),
+        "problem": t.get("problem"), "why": t.get("why"), "segment": t.get("segment"), "want": t.get("want"),
+        "walls_open": [w.get("text") for w in t.get("walls") or [] if w.get("status") == "open"]}
+    mentioned = {}
+    for tid in re.findall(r"(?<![A-Za-z0-9])T\d+(?!\d)", v.get("summary") or ""):
+        if tid != v.get("ticket") and tid in tk and tid not in mentioned:
+            mentioned[tid] = {"title": tk[tid].get("title"),
+                              "problem": (tk[tid].get("problem") or "").strip().split("\n")[0]}
+    card = None
+    path = store._card_path(st, v)
+    if path and Path(path).exists():
+        text = Path(path).read_text(encoding="utf-8")
+        summary = _card_section(text, "给用户的摘要")
+        card = {"summary": summary} if summary else {"direction": _card_direction(text), "workload": _card_item(text, 7)}
+    evs = events.read_all(env.home, v["ticket"])[-5:] if v.get("ticket") else []
+    return {"ok": True,
+            "item": {k: v.get(k) for k in ("id", "kind", "topic", "ticket", "summary", "basis")},
+            "fields": dict(briefs.LIMITS), "required": list(briefs.required(v["kind"])), "say": _reply_hint(v),
+            "ticket": ticket,
+            "mentioned": mentioned, "card": card, "events": [e.get("summary") for e in evs]}
+
+
+def _queue_lines(queue) -> list:
+    """status 文本的决定单：有 brief 的照 brief 原文（项之间空一行）；没有的标「待补背景」；冲突项归 router。"""
+    lines = []
+    for q in queue:
+        if q["kind"] == "conflict":
+            lines.append(f"  {q['id']} [router 处理] conflict：{q['summary'][:60]}")
+        elif q.get("brief_text"):
+            if lines and lines[-1] != "":
+                lines.append("")
+            lines += [f"  {line}" for line in q["brief_text"].splitlines()]
+            lines.append("")
+        else:
+            lines.append(f"  {q['id']} [待补背景] {q['kind']}：{q['summary'][:60]}（挡 {q['blocks']} 张）")
+    while lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
 def cmd_status(a, env):
     with env.locked():
         st = store.load_state(env.state_path)
@@ -2824,17 +3098,24 @@ def cmd_status(a, env):
     slots = env.cfg.get("slots", {"heavy": 3, "light": 2})
     dmn = daemon.status(env.home, env.ctx.now())
     unacked = len(feed.unacked(env.home))
+    funnel, learned = (st.get("analyst") or {}).get("funnel"), analyst.recent_learned(env.home, 3)
     if a.json:
         return {"ok": True, "counts": counts, "slots": slots, "used": used, "queue": queue,
                 "tickets": _status_tickets(st), "external": st["external"], "batch": st["batch"],
-                "daemon": dmn, "feed_unacked": unacked}
-    lines = [f"批次 {st['batch']['id']}（{'已 start' if st['batch']['started'] else '未 start'}）"
+                "daemon": dmn, "feed_unacked": unacked, "notices": st.get("notices") or [],
+                "analyst": {"funnel": funnel, "funnel_line": analyst.funnel_line(funnel), "learned": learned}}
+    lines = [f"产品读数：{analyst.funnel_line(funnel)}"
+             + (f" · 最近学到：{learned[-1]['text']}" if learned else ""),
+             f"批次 {st['batch']['id']}（{'已 start' if st['batch']['started'] else '未 start'}）"
              f" · 重票 {used['heavy']}/{slots.get('heavy')} · 轻票 {used['light']}/{slots.get('light')}",
              f"巡检：{'daemon 在跑（pid ' + str(dmn['pid']) + '）' if dmn['running'] else 'daemon 没在跑'}"
              f" · 最后一次巡检 {dmn['last_patrol_at'] or '—'}{'（超过 3 分钟）' if dmn['stale'] else ''}"
              f" · 没 ack 的事件 {unacked} 条",
              "决定单：" + ("" if queue else "（空）")]
-    lines += [f"  {q['id']} [{q['kind']}] {q['summary']}（挡 {q['blocks']} 张）" for q in queue]
+    lines += _queue_lines(queue)
+    if st.get("notices"):
+        lines.append("知会（不用回）：")
+        lines += [f"  {n.get('text', '')}" for n in st["notices"]]
     lines.append("票：")
     for tid in sorted(st["tickets"], key=lambda x: int(x[1:])):
         t = st["tickets"][tid]
@@ -2906,12 +3187,17 @@ def build_parser():
     s = sub.add_parser("start", help="用户说 start：建 issue、进队列、派")
     s.add_argument("--all", action="store_true")
     s.add_argument("tickets", nargs="*")
+    s = sub.add_parser("brief", help="给决定单上要用户拍板的一项写决策摘要（校验过才存）")
+    s.add_argument("qid"); s.add_argument("--from", dest="source", required=True)
+    s = sub.add_parser("brief-context", help="只读：写 brief 要用的材料（票、提到的别的票、卡的摘要、最近事件）")
+    s.add_argument("qid")
     s = sub.add_parser("answer", help="回答决定单上的一项，原话转给 worker")
     s.add_argument("qid"); s.add_argument("text")
     s.add_argument("--reject", action="store_true", help="驳回方向卡：worker 回第 1 段重写")
     s.add_argument("--as-router", action="store_true",
                    help="router 按票级授权代答（只收业务票的技术细节类方向项 / 卡住 / 冲突项；方向卡、下一个方向、"
                         "核心假设被推翻归用户）：标为 router 决定，不冒充用户原话")
+    s.add_argument("--notice", help="router 代答外部 session 撞锁的冲突项时必带：给用户的一行知会（不用他回）")
     s.add_argument("--go", action="store_true",
                    help="整批 prod 项：router 读懂用户原话是放行整批才加；不带一律不放行（只记原话、项留着）。别的项带它报错")
     s = sub.add_parser("redirect", help="业务票换方向：用户定的方向（--as-user）或出新方向卡交用户（--new-card）；重新排队派新 worker")
@@ -2920,6 +3206,8 @@ def build_parser():
     g.add_argument("--as-user", action="store_true", help="用户定的方向（原话逐字，必填；进 answers.md）")
     g.add_argument("--new-card", action="store_true", help="router 只要一张新方向卡（不带方向）：新 worker 提方向，卡交用户确认")
     g.add_argument("--as-router", action="store_true", help="v2.1 起一律拒：router 不定方向（用 --new-card）")
+    s.add_argument("--overlap", action="store_true",
+                   help="用户原话明确要在当前尝试判完前就开下一个方向（只配 --as-user）：那次尝试开关照开、daily 照判")
     s = sub.add_parser("close", help="关票（收尾：关 issue、清 worktree）：业务票（用户说「关 Tn」）；老票 / 维护票收票"
                                      "（不做 / 前提失效、没有要上 prod 的改动，要 --reason）")
     s.add_argument("ticket"); s.add_argument("--reason", help="老票 / 维护票必填：为什么不做 / 前提怎么失效的")
@@ -3004,6 +3292,8 @@ def build_parser():
     s.add_argument("--touched", type=int, required=True); s.add_argument("--hit-wall", type=int, required=True)
     s.add_argument("--continued", type=int, required=True); s.add_argument("--note", required=True)
     s.add_argument("--new-wall")
+    s.add_argument("--experience", help="碰到改动的人经历了什么（聚合描述，不抄原话）")
+    s.add_argument("--readable", help="按现有样本读不读得出、能分辨的最小差别是几个点")
     s = sub.add_parser("apply-daily", help="daily 的判定 / 新墙逐条落（每条独立，坏的进 errors）")
     s.add_argument("--from", dest="source", required=True)
     s = sub.add_parser("analyst", help="分析 agent（Fable）：手动起一次 / 记校准结果")

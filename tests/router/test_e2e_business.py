@@ -28,7 +28,7 @@ if t == "analyst":                                           # 分析 agent：�
 elif "--session-id" in argv:                                 # 第 1 段：写方向卡
     os.makedirs(f"{home}/cards", exist_ok=True)
     open(f"{home}/cards/{t}.md", "w").write(
-        "## 方向卡\n**1. 问题**\nx\n**3. 方案方向**\n- 合成方向：对准第一道墙\n**4. 为什么不选另一种做法**\ny\n")
+        "## 方向卡\n**1. 问题**\nx\n**3. 方案方向**\n- 合成方向：对准第一道墙\n**4. 为什么不选另一种做法**\ny\n## 给用户的摘要\n问题：合成\n解决什么：合成\n方案要点：合成\n代价：合成\n要用户定什么：合成\n")
     call("progress", "card_ready")
 elif "方向卡已确认" in prompt:                                 # 第 2、3 段：干完开 PR
     call("progress", "pr_opened")

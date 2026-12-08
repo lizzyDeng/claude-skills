@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 import pytest
-from conftest import FIX, SCRIPTS
+from conftest import CARD_SUMMARY, FIX, SCRIPTS
 
 CLI = SCRIPTS / "router.py"
 FAKE = Path(__file__).resolve().parent / "fake_claude.py"
@@ -128,7 +128,7 @@ def test_draft_creates_tickets_without_touching_github(proj):
     assert [(q["kind"], q["summary"]) for q in s["queue"]] == [("start", "派发单已备好（2 张）")]
     assert proj.gh() == [] and proj.claude() == []
     assert "notify" not in out and s["queue"][0]["notified_at"] is None     # R4：draft 不直发，下一轮 tick 推 Lark
-    assert "派发单已备好（2 张）" in (proj.home / "board.html").read_text()
+    assert "router 正在补背景：1 项" in (proj.home / "board.html").read_text()   # 没写 brief 的项不进「等你」
 
 
 def test_draft_same_batch_twice_refuses_without_replace(proj):
@@ -192,7 +192,7 @@ def test_add_creates_user_draft(proj):
 def test_submit_card_queues_card_and_shows_card_solution(proj):
     seed(proj, T1=("kickoff", ["weekly-report"], {"title": "周报口径"}), T2=("queued", [], {"blocked_by": ["T1"]}))
     card = proj.home / "cards" / "T1.md"; card.parent.mkdir()
-    card.write_text("## 方向卡\n**1. 问题**\nx\n**3. 方案方向**\n- 拆 tells 为三项\n- 加口径版本号\n**4. 为什么不选另一种做法**\ny\n")
+    card.write_text("## 方向卡\n**1. 问题**\nx\n**3. 方案方向**\n- 拆 tells 为三项\n- 加口径版本号\n**4. 为什么不选另一种做法**\ny\n" + CARD_SUMMARY)
     out = proj.out("submit-card", "T1", "--card", str(card), "--rounds", "1", "--overtime")
     s = proj.state(); t = s["tickets"]["T1"]
     assert t["status"] == "await_card" and t["solution"]["kind"] == "card"
@@ -354,7 +354,7 @@ def test_submit_card_on_overtime_stops_live_worker(proj, monkeypatch):
     monkeypatch.setenv("FAKE_CLAUDE_SLEEP", "30")
     p = subprocess.Popen([sys.executable, str(FAKE)], start_new_session=True)
     seed(proj, T1=("kickoff", ["a"], {"worker": {"pid": p.pid, "session_id": "s"}}))
-    card = proj.tmp / "c.md"; card.write_text("**3. 方案方向**\n半张卡\n")
+    card = proj.tmp / "c.md"; card.write_text("**3. 方案方向**\n半张卡\n" + CARD_SUMMARY)
     proj.out("submit-card", "T1", "--card", str(card), "--overtime")
     assert p.wait(timeout=10) is not None                 # 超时交卡：后台 worker 先停，等你确认后再续跑
 
@@ -440,7 +440,7 @@ def test_worker_env_cannot_run_router_only_commands(proj):
 def test_submit_card_replaces_older_card_item_and_requires_kickoff(proj):
     s = seed(proj, T1=("kickoff", ["a"]), T2=("executing", ["b"]))
     _queue(proj, s, ("Q1", "T1", "card"))
-    card = proj.tmp / "c.md"; card.write_text("x")
+    card = proj.tmp / "c.md"; card.write_text("x" + CARD_SUMMARY)
     proj.out("submit-card", "T1", "--card", str(card))
     assert [q["kind"] for q in proj.state()["queue"] if q["ticket"] == "T1"] == ["card"]
     assert proj.state()["queue"][0]["id"] != "Q1"
@@ -611,7 +611,7 @@ def test_status_derives_queue_counts_from_stale_legacy_state(proj):     # 复刻
 
 def test_card_item_blocks_its_own_ticket(proj):
     seed(proj, T1=("kickoff", ["weekly-report"]))
-    card = proj.tmp / "c.md"; card.write_text("**3. 方案方向**\n- x\n")
+    card = proj.tmp / "c.md"; card.write_text("**3. 方案方向**\n- x\n" + CARD_SUMMARY)
     qid = proj.out("submit-card", "T1", "--card", str(card))["queue"]
     q = next(x for x in proj.out("status", "--json")["queue"] if x["id"] == qid)
     assert q["blocks"] == 1
@@ -645,7 +645,7 @@ def lark(proj, monkeypatch):
 
 def test_cli_items_are_notified_by_next_tick_once(proj, lark):
     seed(proj, T1=("kickoff", ["weekly-report"]))
-    card = proj.tmp / "c.md"; card.write_text("**3. 方案方向**\n- x\n")
+    card = proj.tmp / "c.md"; card.write_text("**3. 方案方向**\n- x\n" + CARD_SUMMARY)
     qid = proj.out("submit-card", "T1", "--card", str(card))["queue"]
     assert lark == []                                                    # 前台命令不发
     proj.out("tick")
@@ -1751,3 +1751,24 @@ def test_rerelease_restarts_postlaunch_and_keeps_previous_round(proj):
     t = proj.state()["tickets"]["T1"]
     assert t["status"] == "postlaunch" and t["postlaunch"]["results"] == []      # 从新的 t0 重新查
     assert t["postlaunch_prev"] == [first]                                       # 上一轮的结论留档
+
+
+def test_prod_batch_keeps_v1_prod_item_when_ready_unchanged(proj):
+    """v1 的 prod 项：待上 prod 的票没变就保留原项和 Qn，不删了重推（brief 跟着项走，重推会让 brief 白写）。"""
+    seed(proj, T1=("await_prod", ["a"]), T2=("await_prod", ["b"]))
+    first = proj.out("prod-batch")
+    q1 = [q["id"] for q in proj.state()["queue"] if q["kind"] == "prod"]
+    proj.out("prod-batch")
+    q2 = [q["id"] for q in proj.state()["queue"] if q["kind"] == "prod"]
+    assert len(q1) == 1 and q1 == q2, (first, q1, q2)
+
+
+def test_submit_card_requires_user_summary_section(proj):
+    seed(proj, T1=("kickoff", ["a"]))
+    card = proj.tmp / "c.md"
+    card.write_text("## 方向卡\n**3. 方案方向**\n- x\n")
+    r = proj.run("submit-card", "T1", "--card", str(card), check=False)
+    assert r.returncode == 1 and "给用户的摘要" in r.stdout
+    assert proj.state()["tickets"]["T1"]["status"] == "kickoff" and proj.state()["queue"] == []
+    card.write_text(card.read_text() + CARD_SUMMARY)
+    assert proj.out("submit-card", "T1", "--card", str(card))["ok"]

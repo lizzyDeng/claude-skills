@@ -1643,3 +1643,95 @@ def test_requeued_attempt_can_overtime_again(proj):
     s = proj.state(); s["tickets"]["T1"].pop("card_ready_at", None); s["tickets"]["T1"]["kickoff_at"] = "2026-11-02T09:28:00Z"   # 重派 = 新 kickoff_at
     store.save_state(proj.home / "state.json", s)
     assert proj.run()["cards_for_review"] == ["T1"]
+
+
+# ---- 决策摘要（brief）：缺 brief / brief 作废 ⇒ 交一条 brief_needed 叫醒 router ----
+
+def _put_queue(proj, *items, **tickets):
+    s = proj.put(**(tickets or {"T1": ("paused", ["a"])}))
+    s["queue"] = [{"id": qid, "ticket": "T1", "kind": kind, "summary": f"摘要 {qid}", "created_at": T0,
+                   "notified_at": T0} for qid, kind in items]
+    s["seq"]["queue"] = len(items)
+    store.save_state(proj.home / "state.json", s)
+    return s
+
+
+def test_tick_reports_legacy_items_in_one_brief_needed_event(proj):
+    _put_queue(proj, ("Q1", "stuck"), ("Q2", "handson"), ("Q3", "direction"))
+    res = proj.run()
+    assert res["brief_needed"] == [{"qids": ["Q1", "Q2", "Q3"], "stale": []}]
+    assert [e for e in (proj.home / "feed.jsonl").read_text().splitlines() if '"brief_needed"' in e].__len__() == 1
+    assert proj.run()["brief_needed"] == []
+
+
+def test_tick_reports_again_when_brief_goes_stale(proj):
+    from conftest import brief_one
+    s = _put_queue(proj, ("Q1", "stuck"))
+    brief_one(s, "Q1")
+    store.save_state(proj.home / "state.json", s)
+    assert proj.run()["brief_needed"] == []
+    s = proj.state()
+    s["queue"][0]["summary"] = "内容变了"
+    store.save_state(proj.home / "state.json", s)
+    assert proj.run()["brief_needed"] == [{"qids": ["Q1"], "stale": ["Q1"]}]
+
+
+def test_feed_gets_one_brief_needed_event_per_staleness_cycle(proj):
+    """同一 Qn 原地改写（派发单张数变、批量 prod 项）两次：feed 里要有两条 brief_needed，不能按内容去重吞掉第二条。"""
+    from conftest import brief_one
+    s = _put_queue(proj, ("Q1", "stuck"))
+    brief_one(s, "Q1")
+    store.save_state(proj.home / "state.json", s)
+    proj.run()
+    for summ in ("内容变了", "又变了"):
+        s = proj.state()
+        s["queue"][0]["summary"] = summ
+        store.save_state(proj.home / "state.json", s)
+        assert proj.run()["brief_needed"] == [{"qids": ["Q1"], "stale": ["Q1"]}]
+        s = proj.state()
+        brief_one(s, "Q1")                      # router 照新内容重写 brief
+        store.save_state(proj.home / "state.json", s)
+    feed = [e for e in (proj.home / "feed.jsonl").read_text().splitlines() if '"brief_needed"' in e]
+    assert len(feed) == 2, feed
+
+
+def test_tick_skips_conflict_and_new_queue_items(proj):
+    _put_queue(proj, ("Q1", "conflict"))
+    s = proj.state()
+    s["tickets"]["T1"].update(running("executing", ["weekly-report"], log=log_with(proj, "T1", '{"type":"result","is_error":false}'))[2])
+    s["tickets"]["T1"]["status"] = "executing"
+    store.save_state(proj.home / "state.json", s)
+    events.emit(proj.home, "T1", "decision", "要跑 40 次真 LLM，约 $3", "bench.sh", tags=["spend"], at="2026-11-02T10:01:00Z")
+    res = proj.run()
+    new = res["new_queue"]
+    assert new and res["brief_needed"] == []
+    assert all(q.get("brief_asked") for q in proj.state()["queue"] if q["id"] in new)
+    assert proj.run()["brief_needed"] == []
+
+
+# ---- 外部 session 撞锁：冲突项记下是谁；知会在冲突消失后移走 ----
+
+EXT = {"/wt/x": {"surfaces": ["her-reply-prompt"], "weight": "light", "active": True, "locking": True}}
+
+
+def _step1(proj, monkeypatch, ext, notices=None):
+    import discover
+    proj.put(T1=running("executing", ["her-reply-prompt"]))
+    monkeypatch.setattr(discover, "scan", lambda *a, **k: ext)
+    s = proj.state()
+    if notices is not None:
+        s["notices"] = notices
+    tick.Run(proj.ctx, proj.root, proj.cfg, s).step1_external()
+    return s
+
+
+def test_step1_marks_external_conflict_item(proj, monkeypatch):
+    s = _step1(proj, monkeypatch, EXT)
+    q = s["queue"][0]
+    assert (q["kind"], q["external"], q["conflict_key"]) == ("conflict", "x", "/wt/x|her-reply-prompt|T1")
+
+
+def test_notice_dropped_when_collision_gone(proj, monkeypatch):
+    s = _step1(proj, monkeypatch, EXT, notices=[{"key": "/wt/x|her-reply-prompt|T1", "text": "a"},
+                                                 {"key": None, "text": "b"}, {"key": "/wt/gone|a|T1", "text": "c"}])
+    assert [n["text"] for n in s["notices"]] == ["a"]

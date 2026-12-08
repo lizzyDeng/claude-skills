@@ -15,6 +15,8 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import brief as briefs
+
 DRAFT = "draft"
 QUEUED = "queued"
 KICKOFF = "kickoff"
@@ -310,6 +312,16 @@ def round_note(rnd: dict, branch: str, base: str) -> str:
             "（PR 正文写 Closes）；报过 --more 后发现没有下一项：progress impl_done 退出。")
 
 
+def superseded_by(t: dict, a: dict):
+    """用户提前开了下一个方向（redirect --overlap 记 overlap_at）、下一次尝试也已上线：这次的读数窗到下一次上线截止，
+    样本不会再增 ⇒ 返回盖住它的那次尝试号；没被盖住 → None。"""
+    if not a.get("overlap_at"):
+        return None
+    later = [x.get("n") for x in t.get("attempts") or [] if not x.get("historical")
+             and isinstance(x.get("n"), int) and isinstance(a.get("n"), int) and x["n"] > a["n"]]
+    return min(later) if later else None
+
+
 def current_attempt(t: dict):
     """业务票的「当前尝试」= 最后一条非历史的尝试（历史尝试是并进来的老票，不参与判定）；没有 → None。
     daily 的票况、verdict、released 的在途检查、看板 / status 的最近判定都按它。"""
@@ -409,7 +421,10 @@ def _break_wall(t: dict, wid=None) -> None:
 
 
 def record_verdict(state: dict, tid: str, n: int, verdict: str, at: str, *, touched: int,
-                   hit_wall: int, continued: int, note: str, new_wall: str = None) -> dict:
+                   hit_wall: int, continued: int, note: str, new_wall: str = None,
+                   experience: str = None, readable=None) -> dict:
+    """experience（碰到改动的人经历了什么，聚合描述）/ readable（这次读不读得出、能分辨的最小差别）：
+    给了才记到尝试上（旧产出没有这两项也照收）；待样本之后重判时新的覆盖旧的。"""
     if verdict not in BIZ_VERDICTS:
         raise ValueError(f"未知判定 {verdict}")
     t = state["tickets"][tid]
@@ -420,6 +435,12 @@ def record_verdict(state: dict, tid: str, n: int, verdict: str, at: str, *, touc
         raise ValueError(f"尝试 {n} 是历史记录，不能记判定")
     if verdict == "wall_broken_not_retained" and not new_wall:
         raise ValueError("wall_broken_not_retained 必须给 new_wall")
+    if verdict == "pending_sample" and superseded_by(t, a):   # 读数窗已被下一次上线截止：同满 7 天，按已有样本判
+        if hit_wall:
+            raise ValueError(f"尝试 {n} 的读数窗已被尝试 {superseded_by(t, a)} 截止（用户提前开了下一个方向）："
+                             "样本不会再增，走到墙的有几个按几个判")
+        verdict = "no_entry"
+        note = f"{note}（读数窗已被尝试 {superseded_by(t, a)} 截止，碰到 {touched} 人、没人走到墙：按没入口判）"
     if verdict == "pending_sample":
         since = a.get("pending_since")
         if since and _iso(at) - _iso(since) >= timedelta(days=PENDING_CAP_DAYS):
@@ -429,6 +450,10 @@ def record_verdict(state: dict, tid: str, n: int, verdict: str, at: str, *, touc
             verdict = "no_entry"
             note = f"{note}（待样本满 {PENDING_CAP_DAYS} 天，碰到 {touched} 人、没人走到墙：按没入口判）"
     a.update(verdict=verdict, verdict_at=at, touched=touched, hit_wall=hit_wall, continued=continued, note=note)
+    if experience is not None:
+        a["experience"] = experience
+    if readable is not None:
+        a["readable"] = readable
     if verdict == "pending_sample":
         a.setdefault("pending_since", at)
     else:
@@ -613,8 +638,15 @@ def queue_blocks(state, q) -> int:
     return (1 if t["status"] not in (DONE, SKIP) else 0) + len(blocked)
 
 
+def _card_path(state, q):
+    if q.get("kind") != "card":
+        return None
+    return ((state["tickets"].get(q.get("ticket") or "") or {}).get("card") or {}).get("path")
+
+
 def queue_view(state) -> list:
     """决定单的读视图：每项浅拷贝 + 现算 blocks；start 项的「几张」按当前草稿重写；按 (-impact, -blocks, 序号) 排。
+    每项再挂 brief 视图：basis（现在的指纹）；存的 brief 指纹对得上 ⇒ brief / brief_text，对不上 ⇒ brief_stale（当没有）。
     只读：不改 state 本身（status 这类只读命令不存盘）。"""
     out = []
     for q in state["queue"]:
@@ -623,6 +655,12 @@ def queue_view(state) -> list:
         if q.get("kind") == "start":
             v["summary"] = f"派发单已备好（{v['blocks']} 张）"
         v["impact"] = queue_impact(state, q)
+        v["basis"] = briefs.fingerprint(v)
+        saved = q.get("brief") if isinstance(q.get("brief"), dict) else None
+        fresh = saved is not None and saved.get("basis") == v["basis"]
+        v["brief"] = saved if fresh else None
+        v["brief_stale"] = saved is not None and not fresh
+        v["brief_text"] = briefs.render(v, saved, _card_path(state, q)) if fresh else None
         out.append(v)
     return sorted(out, key=lambda v: (-v["impact"], -v["blocks"], int(v["id"][1:])))
 

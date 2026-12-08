@@ -162,6 +162,10 @@ def _key(kind, item, state) -> str:
             f"analyst_done:{item.get('mode')}:{_h(item.get('error'))}"
     if kind == "prod_ready" and isinstance(item, dict):
         return f"prod_ready:{tid}:{_last_status_at(t, 'await_prod')}"
+    if kind == "brief_needed" and isinstance(item, dict):
+        # 同一 Qn 原地改写后再次作废：事件内容一样，但指纹（step6b 记在 brief_asked 里）变了 ⇒ 新 key
+        asked = {q.get("id"): q.get("brief_asked") for q in state.get("queue") or []}
+        return "brief_needed:" + ",".join(f"{qid}@{asked.get(qid) or ''}" for qid in item.get("qids") or [])
     return f"{kind}:{_h(item)}"
 
 

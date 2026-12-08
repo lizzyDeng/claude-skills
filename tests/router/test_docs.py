@@ -15,7 +15,7 @@ def help_commands():
     return set(re.search(r"\{([a-z,-]+)\}", out).group(1).split(","))
 
 
-ANALYST_MODES = ("daily", "weekly", "calibrate", "migrate")
+ANALYST_MODES = ("daily", "weekly", "calibrate", "migrate", "play")
 
 
 def test_docs_reference_only_existing_subcommands():
@@ -178,7 +178,8 @@ def test_skill_documents_postlaunch_protocol():
 
 GH_FIELDS = ("title", "segment", "want", "walls", "metric", "evidence")
 PROBLEM_KEYS = {"key", "title", "segment", "want", "walls", "metric", "evidence", "impact", "absorbs", "new_evidence"}
-VERDICT_KEYS = {"ticket", "attempt", "verdict", "touched", "hit_wall", "continued", "note", "new_wall"}
+VERDICT_KEYS = {"ticket", "attempt", "verdict", "touched", "hit_wall", "continued", "note", "new_wall",
+                "experience", "readable"}
 
 
 def _analyst_tpl(mode):
@@ -212,14 +213,19 @@ def test_analyst_templates_contract():
         assert all(f in red[0] for f in GH_FIELDS) and "uid" in red[0] and "原话" in red[0], (mode, red[0])
         ex = _json_example(text, mode)
         if mode == "daily":
-            assert set(ex) <= {"verdicts", "walls", "notes"} and ex["verdicts"], set(ex)
+            import router
+            assert set(ex) <= {"verdicts", "walls", "notes", "funnel"} and ex["verdicts"], set(ex)
             for v in ex["verdicts"]:
                 assert set(v) == VERDICT_KEYS, set(v) ^ VERDICT_KEYS
                 assert v["verdict"] in store.BIZ_VERDICTS
                 assert all(type(v[k]) is int for k in ("attempt", "touched", "hit_wall", "continued"))
                 if v["verdict"] == "wall_broken_not_retained":
                     assert v["new_wall"]
+                assert v["experience"] and {"enough", "min_diff_points", "basis"} <= set(v["readable"])
             assert all(set(w) == {"ticket", "text"} for w in ex["walls"])
+            router._check_funnel(ex["funnel"])                        # 和 apply-daily 的校验是同一个函数
+        elif mode == "play":
+            _check_play_example(ex)
         else:
             _check_problems(mode, ex)
     # 校准：盲跑，只给数据入口和时间范围
@@ -227,6 +233,27 @@ def test_analyst_templates_contract():
     assert "$state_summary" not in cal and "$home" not in cal
     assert "$brief" in cal and "$since" in cal and "$until" in cal
     assert all(p["absorbs"] == [] for p in _json_example(cal, "calibrate")["problems"])
+
+
+def _check_play_example(ex):
+    """play 的输出示例照抄也收得进来：用和收产出同一个校验函数，票况合成（示例引用的 T1 a2 判了没用）。"""
+    import analyst
+    import router
+    from conftest import make_state
+    assert ex.get("mode") == "play"
+    assert {"plays_observed", "hypotheses", "refuted_review", "learned", "escalate"} <= set(ex)
+    assert ex["hypotheses"] and len(ex["hypotheses"]) <= analyst.MAX_HYPOTHESES and ex["refuted_review"]
+    for h in ex["hypotheses"]:
+        assert set(analyst.HYPO_KEYS) <= set(h), set(analyst.HYPO_KEYS) - set(h)
+    for p in ex["plays_observed"]:
+        assert {"segment", "how_they_play", "hooked_at", "we_designed", "gap"} <= set(p)
+    st = make_state(T1=("postlaunch", [], {"kind": "business", "attempts": [
+        {"n": 1, "direction": "合成甲", "verdict": "useful", "verdict_at": "2026-11-10T00:00:00Z"},
+        {"n": 2, "direction": "合成乙", "verdict": "useless", "verdict_at": "2026-11-12T00:00:00Z"}]}))
+
+    class Env:
+        cfg = {"leak_guard_globs": []}
+    router._check_play(Env(), st, {"must_review": ["T1 a2"], "streaks": []}, ex)
 
 
 def test_analyst_daily_three_steps_and_verdict_words():
@@ -467,3 +494,36 @@ def test_analyst_weekly_looks_at_the_screen_before_first_message_and_needs_absol
     assert "第一句话之前" in sec and "看不到" in sec                              # 没开口就走的人读对话看不到
     assert "实物" in sec and "截图" in sec and "外部" in sec and "对照" in sec
     assert "比不出差别" in sec and "整体水平未判" in sec                            # 只比了相对差别要写明
+
+
+def test_worker_doc_card_has_user_summary_before_self_check():
+    text = (SKILL / "worker.md").read_text(encoding="utf-8")
+    sec = _section(text, "方向卡模板")
+    line = next(l for l in sec.splitlines() if "`## 给用户的摘要`" in l)
+    assert "`## 交卡前自查` 之前" in line                          # 位置：在自查之前
+    tail = sec[sec.index("`## 给用户的摘要`"):]
+    for k in ("问题", "解决什么", "方案要点", "代价", "要用户定什么"):
+        assert k in tail, k
+    assert "submit-card" in tail and "票号" in tail
+
+
+def test_skill_brief_protocol():
+    text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    s1, s2, s4, s5, s8 = (_section(text, h) for h in ("1.", "2.", "4.", "5.", "8."))
+    assert "[待补背景]" in s1 and "brief-context" in s1 and "router.py brief" in s1 and "[router 处理]" in s1
+    rows = {m.group(1): line for line in s2.splitlines() for m in [re.match(r"^\|\s*`([a-z_]+)`", line)] if m}
+    assert "≤ 100 字" not in rows["new_queue"] and "router.py brief" in rows["new_queue"]
+    assert "给用户的摘要" in s4 and "router.py brief" in s4
+    assert "--notice" in s5 and "所有票" in s5
+    assert "每条 ≤ 100 字" not in s8 and "brief" in s8 and "知会" in s8
+
+
+def test_skill_documents_brief_schema_and_no_bare_tell_for_queue_rows():
+    text = (SKILL / "SKILL.md").read_text(encoding="utf-8")
+    s2, s8 = _section(text, "2."), _section(text, "8.")
+    for k in ("title", "problem", "impact", "plan", "cost", "recommend", "reply"):
+        assert f"`{k}`" in s8, k
+    assert "brief-context" in s8 and "Qn" in s8 and all(n in s8 for n in ("30", "250", "150"))
+    rows = {m.group(1): line for line in s2.splitlines() for m in [re.match(r"^\|\s*`([a-z_]+)`", line)] if m}
+    for k in ("return_to_user", "prod_ready"):                 # 这两类会推决定单项：交 brief，不另写一段
+        assert "告诉用户（≤ 100 字）" not in rows[k] and "router.py brief" in rows[k], k

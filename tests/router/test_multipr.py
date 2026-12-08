@@ -723,7 +723,7 @@ def open_pr(more=None):
 if "--session-id" in argv:                                   # 第 1 段：写方向卡
     os.makedirs(home + "/cards", exist_ok=True)
     open(home + "/cards/" + t + ".md", "w").write(
-        "## 方向卡\n**3. 方案方向**\n- 合成：两个条目，一条一个 PR\n**4. 为什么不选另一种做法**\n合成\n")
+        "## 方向卡\n**3. 方案方向**\n- 合成：两个条目，一条一个 PR\n**4. 为什么不选另一种做法**\n合成\n## 给用户的摘要\n问题：合成\n解决什么：合成\n方案要点：合成\n代价：合成\n要用户定什么：合成\n")
     call("progress", "card_ready")
 elif "方向卡已确认" in prompt:                                 # 第 1 条：开 PR，后面还有
     open_pr(more="第 2 条：合成条目")
@@ -796,7 +796,7 @@ def test_card_ready_while_executing_goes_to_review(mp):                         
         "worker": worker("sid-1", wt, pid=DEAD_PID, log=str(log))}))
     mp.register("sid-1", wt)
     card = mp.home / "cards" / "T1.md"; card.parent.mkdir(parents=True, exist_ok=True)
-    card.write_text("## 方向卡\n**3. 方案方向**\n- 合成：拆下一道墙\n**4. 为什么不选另一种做法**\n合成\n")
+    card.write_text("## 方向卡\n**3. 方案方向**\n- 合成：拆下一道墙\n**4. 为什么不选另一种做法**\n合成\n## 给用户的摘要\n问题：合成\n解决什么：合成\n方案要点：合成\n代价：合成\n要用户定什么：合成\n")
     mp.out("progress", "card_ready", "--ticket", "T1")                            # 照用户回答写好了新方向卡
     out = mp.out("tick")
     t = mp.state()["tickets"]["T1"]
@@ -834,7 +834,7 @@ def test_previous_run_events_in_same_second_not_reread(fk):                     
     # 旧的 card_ready 被当成执行中出的新卡；第 1 轮的 pr_opened --more 被第 2 轮再读一次 ⇒ 最后一个 PR 被当成「后面还有」
     wt = _clean_wt(fk)
     card = fk.home / "cards" / "T1.md"; card.parent.mkdir(parents=True, exist_ok=True)
-    card.write_text("## 方向卡\n**3. 方案方向**\n- 合成：两个条目\n**4. 为什么不选另一种做法**\n合成\n")
+    card.write_text("## 方向卡\n**3. 方案方向**\n- 合成：两个条目\n**4. 为什么不选另一种做法**\n合成\n## 给用户的摘要\n问题：合成\n解决什么：合成\n方案要点：合成\n代价：合成\n要用户定什么：合成\n")
     fk.put(T1=("kickoff", ["llm-config"], _maint(card_confirmed=False, worker={
         "session_id": "sid", "worktree": str(wt), "pid": 123, "branch": "router/T1", "runs": 1, "started_at": T0,
         "log": fk_log(fk, "T1")})))
