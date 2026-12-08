@@ -15,6 +15,11 @@ SESSION_ENV = ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_CHILD_SESSIO
                "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_PID")
 
 
+# ps -o lstart 随 locale 变（zh_CN「三 12/ 2 23:01:51 2026」/ en「Wed Dec  2 23:01:51 2026」）。启动回执在 router 会话里写、
+# 判活在 daemon 里查，两边 locale 可能不同 ⇒ 对不上 ⇒ 活着的 worker 被判「没结果就退出」（2026-12-02 实证）。一律 C locale。
+# exec_receipt.py 用 python3 -I 起、不 import 本模块：那里同样写死 C locale，两处必须一致。
+PS_C_LOCALE = {"LC_ALL": "C", "LANG": "C"}
+
 TIMEOUT_RC = 124                 # 超时的返回码（同 coreutils timeout）：调用方一律归入 unknown，绝不当成「不存在」
 EXEC_WRAPPER = Path(__file__).resolve().with_name("exec_receipt.py")
 EXEC_CONFIRM_S = 30              # 等 wrapper 确认 exec 的上限；超了按「已起」处理（宁可少派，不重起）
@@ -112,7 +117,7 @@ class Ctx:
             return None
         try:
             r = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
-                               stdin=subprocess.DEVNULL, timeout=30)
+                               stdin=subprocess.DEVNULL, timeout=30, env={**os.environ, **PS_C_LOCALE})
         except (subprocess.TimeoutExpired, OSError):
             return None
         if r.returncode != 0:                  # 超时 124 / 找不到进程 / ps 自己出错：一律「查不到」，不拿半截输出当启动时间
