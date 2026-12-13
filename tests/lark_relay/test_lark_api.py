@@ -166,3 +166,131 @@ def test_network_error_is_lark_error():
     with pytest.raises(lark_api.LarkError) as e:
         api.token()
     assert e.value.code == -1
+
+
+# ---- 拉用户发来的图：GET /im/v1/messages/{id}/resources/{key}?type=image，urlopen 换成假的 ----
+
+import io  # noqa: E402
+import time  # noqa: E402
+import urllib.error  # noqa: E402
+import urllib.request  # noqa: E402
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"x" * 100
+
+
+class FakeResp:
+    def __init__(self, data, ctype="image/png", length=True, delay=0.0):
+        self.headers = {"Content-Type": ctype}
+        if length:
+            self.headers["Content-Length"] = str(len(data))
+        self._buf = io.BytesIO(data)
+        self._delay = delay
+
+    def read(self, n=-1):
+        if self._delay:
+            time.sleep(self._delay)
+        return self._buf.read(n)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+def http_error(status, body):
+    return urllib.error.HTTPError("https://x", status, "err", {}, io.BytesIO(json.dumps(body).encode()))
+
+
+@pytest.fixture
+def urlopen(monkeypatch):
+    """每次调用按顺序取一个结果：FakeResp 照常返回，异常就抛。记下 (url, headers, timeout)。"""
+    queue, seen = [], []
+
+    def fake(req, timeout=None):
+        seen.append((req.full_url, dict(req.header_items()), timeout))
+        r = queue.pop(0)
+        if isinstance(r, BaseException):
+            raise r
+        return r
+    monkeypatch.setattr(urllib.request, "urlopen", fake)
+    fake.queue, fake.seen = queue, seen
+    return fake
+
+
+def test_message_image_success(urlopen):
+    urlopen.queue.append(FakeResp(PNG, ctype="image/png"))
+    api, _ = make([])
+    assert api.message_image("om_1", "img_v3_a") == (PNG, "image/png")
+    url, headers, timeout = urlopen.seen[0]
+    u = urlparse(url)
+    assert u.path == "/open-apis/im/v1/messages/om_1/resources/img_v3_a" and parse_qs(u.query) == {"type": ["image"]}
+    assert headers["Authorization"] == "Bearer t1" and timeout == 15
+
+
+def test_message_image_ids_are_url_escaped(urlopen):
+    urlopen.queue.append(FakeResp(PNG))
+    api, _ = make([])
+    api.message_image("om_1/../x", "k?y")
+    assert urlparse(urlopen.seen[0][0]).path == "/open-apis/im/v1/messages/om_1%2F..%2Fx/resources/k%3Fy"
+
+
+def test_message_image_permission_error(urlopen):
+    urlopen.queue.append(http_error(400, {"code": 99991672, "msg": "Access denied. One of the following scopes is "
+                                                                   "required: [im:resource]"}))
+    api, _ = make([])
+    with pytest.raises(lark_api.LarkError) as e:
+        api.message_image("om_1", "img_v3_a")
+    assert e.value.code == 99991672 and e.value.code in lark_api.NO_SCOPE
+
+
+def test_message_image_json_on_200_is_an_error(urlopen):
+    urlopen.queue.append(FakeResp(json.dumps({"code": 234003, "msg": "file not in msg"}).encode(),
+                                  ctype="application/json; charset=utf-8"))
+    api, _ = make([])
+    with pytest.raises(lark_api.LarkError) as e:
+        api.message_image("om_1", "img_v3_a")
+    assert e.value.code == 234003
+
+
+def test_message_image_expired_token_retried_once(urlopen):
+    urlopen.queue += [http_error(400, {"code": 99991663, "msg": "token expired"}), FakeResp(PNG)]
+    api, _ = make([])
+    assert api.message_image("om_1", "img_v3_a")[0] == PNG
+    assert [h["Authorization"] for _, h, _ in urlopen.seen] == ["Bearer t1", "Bearer t2"]
+
+
+def test_message_image_socket_timeout(urlopen):
+    urlopen.queue.append(TimeoutError("timed out"))
+    api, _ = make([])
+    with pytest.raises(lark_api.LarkError) as e:
+        api.message_image("om_1", "img_v3_a")
+    assert e.value.code == lark_api.TIMEOUT
+
+
+def test_message_image_connect_timeout(urlopen):
+    urlopen.queue.append(urllib.error.URLError(TimeoutError("timed out")))
+    api, _ = make([])
+    with pytest.raises(lark_api.LarkError) as e:
+        api.message_image("om_1", "img_v3_a")
+    assert e.value.code == lark_api.TIMEOUT
+
+
+def test_message_image_slow_body_hits_overall_deadline(urlopen):
+    urlopen.queue.append(FakeResp(PNG * 10, delay=1.0))            # 每次 read 卡 1 秒：调用方不能跟着等
+    api, _ = make([])
+    t0 = time.monotonic()
+    with pytest.raises(lark_api.LarkError) as e:
+        api.message_image("om_1", "img_v3_a", timeout_s=0.3)
+    assert e.value.code == lark_api.TIMEOUT
+    assert time.monotonic() - t0 < 0.9
+
+
+def test_message_image_size_cap(urlopen):
+    urlopen.queue.append(FakeResp(b"x" * 101, length=True))       # Content-Length 就超了：不读
+    urlopen.queue.append(FakeResp(b"x" * 101, length=False))      # 没给长度：边读边数
+    api, _ = make([])
+    for _ in range(2):
+        with pytest.raises(lark_api.LarkError) as e:
+            api.message_image("om_1", "img_v3_a", max_bytes=100)
+        assert e.value.code == lark_api.TOO_LARGE

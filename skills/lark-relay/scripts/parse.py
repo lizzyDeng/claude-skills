@@ -4,6 +4,7 @@
 - 「获取会话历史消息」接口的一项（msg_type / body.content / sender.id），用于补齐
 
 统一后的键：message_id, chat_id, chat_type, sender_open_id, sender_type, create_time, root_id, parent_id, kind, text
+有图（图片消息、富文本里的图）时多一个 image_keys（按出现顺序）：listener 拿它下载，下载完就去掉，不进 inbox。
 """
 import json
 
@@ -15,10 +16,7 @@ def _mention_names(mentions) -> dict:
 
 
 def _post_lines(obj: dict, names: dict) -> list:
-    for loc in _LOCALES:                                 # 有的形状外面包一层语言
-        if isinstance(obj.get(loc), dict) and "content" in obj[loc]:
-            obj = obj[loc]
-            break
+    obj = _post_body(obj)                                # 有的形状外面包一层语言
     lines = []
     if obj.get("title"):
         lines.append(obj["title"])
@@ -42,6 +40,36 @@ def _post_lines(obj: dict, names: dict) -> list:
                 parts.append(str(el["text"]))
         lines.append("".join(parts))
     return lines
+
+
+def _post_body(obj: dict) -> dict:
+    for loc in _LOCALES:
+        if isinstance(obj.get(loc), dict) and "content" in obj[loc]:
+            return obj[loc]
+    return obj
+
+
+def image_keys(msg_type: str, content: str) -> list:
+    """图片消息的 image_key；富文本（post）里每个 img 的 image_key，按出现顺序。没有图 / 解析不了 ⇒ []。"""
+    try:
+        obj = json.loads(content)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(obj, dict):
+        return []
+    if msg_type == "image":
+        k = obj.get("image_key")
+        return [k] if isinstance(k, str) and k else []
+    if msg_type != "post":
+        return []
+    paras = _post_body(obj).get("content")
+    keys = []
+    for para in paras if isinstance(paras, list) else []:
+        for el in para if isinstance(para, list) else []:
+            k = el.get("image_key") if isinstance(el, dict) and el.get("tag") == "img" else None
+            if isinstance(k, str) and k:
+                keys.append(k)
+    return keys
 
 
 def content_text(msg_type: str, content: str, mentions=None) -> str:
@@ -68,11 +96,18 @@ def content_text(msg_type: str, content: str, mentions=None) -> str:
     return f"[{msg_type}]"
 
 
+def _with_images(msg: dict, content: str) -> dict:
+    keys = image_keys(msg["kind"], content)
+    if keys:
+        msg["image_keys"] = keys
+    return msg
+
+
 def normalize(event: dict) -> dict:
     m = event.get("message") or {}
     s = event.get("sender") or {}
     kind = m.get("message_type") or ""
-    return {
+    return _with_images({
         "message_id": m.get("message_id"),
         "chat_id": m.get("chat_id"),
         "chat_type": m.get("chat_type"),
@@ -83,13 +118,14 @@ def normalize(event: dict) -> dict:
         "parent_id": m.get("parent_id") or None,
         "kind": kind,
         "text": content_text(kind, m.get("content") or "{}", m.get("mentions")),
-    }
+    }, m.get("content") or "{}")
 
 
 def normalize_listed(item: dict) -> dict:
     s = item.get("sender") or {}
     kind = item.get("msg_type") or ""
-    return {
+    content = (item.get("body") or {}).get("content") or "{}"
+    return _with_images({
         "message_id": item.get("message_id"),
         "chat_id": item.get("chat_id"),
         "chat_type": "p2p",
@@ -99,5 +135,5 @@ def normalize_listed(item: dict) -> dict:
         "root_id": item.get("root_id") or None,
         "parent_id": item.get("parent_id") or None,
         "kind": kind,
-        "text": content_text(kind, (item.get("body") or {}).get("content") or "{}", item.get("mentions")),
-    }
+        "text": content_text(kind, content, item.get("mentions")),
+    }, content)

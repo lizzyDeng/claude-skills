@@ -4,6 +4,9 @@
 - 非私聊、非真人（机器人自己、应用）→ 丢；没绑机主或不是机主 → 丢。都不回复，日志只记 message_id。
 - 绑定中（owner.json pending）：第一个发消息的人记成 pending_confirm，回一句让机主去终端确认。
 - 合并转发：拉子消息 + 发言人名字（通讯录权限没开就写「某人」）。
+- 图片（图片消息、富文本里的图）：存下这条之前拉到 <home>/media/<message_id>[-<第几张>].<扩展名>（扩展名看 Content-Type），
+  text 里那张图写成「[图片 <绝对路径>]」，路径另列在 images 里。拉不到（没开 im:resource、超时 15 秒、超过 20 MB……）
+  ⇒ 写「[图片，下载失败：原因]」，消息照存。只拉新消息（去重之后），补齐不会反复下载。
 - 叫醒总管：总管跑在 Herdr 里（dispatcher.json 有 hc 终端、终端还活着）⇒ 后台线程 hc send 一句固定的话叫它跑
   relay feed（原文不进终端），一阵子只叫一次；叫过 5 分钟还有没 ack 的再叫。不在 Herdr 里 ⇒ 照旧靠 feed --follow。
   起因：11-24 两次 Monitor 到期的通知叫不醒空闲的总管；hc send 等于替用户打字，空闲也会醒。
@@ -16,9 +19,11 @@
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -39,6 +44,11 @@ COALESCE_S = 1.0          # 补齐一次会存下好几条：攒一下，只叫�
 REPING_S = 300            # 叫过 5 分钟还有没 ack 的：再叫（当时它可能卡在权限框上、正在压缩……）
 HC_TIMEOUT_S = 90         # hc send 会等用户在那个终端里没打完的草稿，最长 60 秒
 HC_EXIT = {9: "blocked", 3: "offline", 11: "offline"}   # hc 退出码：9 blocked，3 not_found，11 finished
+IMAGE_TAG = "[图片]"         # parse 给每张图留的占位
+IMAGES_PER_MSG_MAX = 9      # 一条消息最多拉几张（每张最多等 15 秒，都在长连接回调里）
+_IMAGE_EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/pjpeg": ".jpg",
+              "image/gif": ".gif", "image/webp": ".webp", "image/bmp": ".bmp", "image/heic": ".heic",
+              "image/heif": ".heif", "image/tiff": ".tiff"}
 OFFLINE_TEXT = "已存下，总管不在线，回来后处理"
 BIND_TEXT = "收到绑定请求，请在终端运行 relay.py bind --confirm"
 
@@ -153,6 +163,106 @@ def _expand_merged(msg: dict, api) -> dict:
     return {**msg, "items": [{"sender": names.get(i.get("sender_open_id")) or "某人", "text": i["text"]} for i in items]}
 
 
+# ---- 图片 ----
+
+def image_ext(content_type: str, data: bytes) -> str:
+    """扩展名看 Content-Type；Lark 回 octet-stream 之类认不出的，看文件头；还认不出 ⇒ .bin。"""
+    ext = _IMAGE_EXT.get((content_type or "").split(";")[0].strip().lower())
+    if ext:
+        return ext
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return ".bin"
+
+
+def image_fail_reason(err: Exception) -> str:
+    """写进 feed 的一句短原因。"""
+    if not isinstance(err, lark_api.LarkError):
+        return type(err).__name__
+    if err.code in lark_api.NO_SCOPE or "scope" in err.msg.lower():
+        return "无权限 im:resource"
+    if err.code == lark_api.TIMEOUT:
+        return f"超时 {lark_api.RESOURCE_TIMEOUT_S} 秒"
+    if err.code == lark_api.TOO_LARGE:
+        return f"超过 {lark_api.RESOURCE_BYTES_MAX // (1024 * 1024)} MB"
+    if err.code == -1:
+        return "网络错误"
+    return f"lark {err.code}"
+
+
+def _media_dir() -> Path:
+    d = store.home() / "media"
+    d.mkdir(mode=0o700, exist_ok=True)
+    return d
+
+
+def _save_image(api, message_id: str, key: str, stem: str) -> str:
+    """拉一张图，存成 <home>/media/<stem><扩展名>（600，先写临时文件再改名）。文件名不用用户给的任何名字。"""
+    data, ctype = api.message_image(message_id, key)
+    d = _media_dir()
+    path = d / f"{stem}{image_ext(ctype, data)}"
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return str(path)
+
+
+def _fill_images(text: str, labels: list) -> str:
+    """text 里的「[图片]」按顺序换成每张图的结果。个数对不上（用户自己打了「[图片]」这几个字）⇒ 原文不动，结果接在后面。"""
+    if text.count(IMAGE_TAG) == len(labels):
+        parts = text.split(IMAGE_TAG)
+        return parts[0] + "".join(label + rest for label, rest in zip(labels, parts[1:]))
+    return "\n".join([text, *labels]) if text else "\n".join(labels)
+
+
+def _attach_images(msg: dict, api) -> dict:
+    msg = dict(msg)
+    keys = msg.pop("image_keys", None) or []
+    mid = msg.get("message_id")
+    stem = re.sub(r"[^A-Za-z0-9_-]", "_", str(mid or ""))[:120] or "msg"   # message_id 只留安全字符：不会跳出 media/
+    labels, paths = [], []
+    for i, key in enumerate(keys, 1):
+        if i > IMAGES_PER_MSG_MAX:
+            labels.append(f"[图片，没下载：一条最多拉 {IMAGES_PER_MSG_MAX} 张]")
+            continue
+        try:
+            p = _save_image(api, mid, key, stem if len(keys) == 1 else f"{stem}-{i}")
+        except Exception as e:  # noqa: BLE001  —— 一张图拉不到只影响这一张，消息照存
+            reason = image_fail_reason(e)
+            log("image_failed", message_id=mid, n=i, code=getattr(e, "code", None), reason=reason)
+            labels.append(f"[图片，下载失败：{reason}]")
+            continue
+        log("image_saved", message_id=mid, n=i)
+        paths.append(p)
+        labels.append(f"[图片 {p}]")
+    msg["text"] = _fill_images(msg.get("text") or "", labels)
+    msg["images"] = paths
+    return msg
+
+
+def _with_images(msg: dict, api) -> dict:
+    """拉图失败无论怎么失败，都不能让这条消息丢掉。"""
+    try:
+        return _attach_images(msg, api)
+    except Exception as e:  # noqa: BLE001
+        rest = {k: v for k, v in msg.items() if k != "image_keys"}
+        label = f"[图片，下载失败：{type(e).__name__}]"
+        return {**rest, "text": _fill_images(rest.get("text") or "", [label] * len(msg.get("image_keys") or [])),
+                "images": []}
+
+
 def _outcome(msg: dict, result: str) -> str:
     log("handle", message_id=msg.get("message_id"), kind=msg.get("kind"), outcome=result)
     return result
@@ -172,6 +282,8 @@ def handle(msg: dict, api) -> str:
         return _outcome(msg, "duplicate")                 # 先去重：补齐会反复看到已经存过的消息
     if msg.get("kind") == "merge_forward":
         msg = _expand_merged(msg, api)
+    if msg.get("image_keys"):
+        msg = _with_images(msg, api)                      # 去重之后才拉：补齐每 5 分钟看一遍，不能每次重下
     entry = store.append_message(msg)
     if entry is None:
         return _outcome(msg, "duplicate")

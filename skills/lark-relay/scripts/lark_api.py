@@ -4,11 +4,13 @@ token、secret 不打印、不写日志。
 """
 import json
 import os
+import socket
+import threading
 import time
 import uuid
 import urllib.error
 import urllib.request
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import parse
 
@@ -16,6 +18,11 @@ BASE = "https://open.larksuite.com"
 _TOKEN_PATH = "/open-apis/auth/v3/tenant_access_token/internal"
 _EXPIRED = {99991663, 99991661, 99991668}
 _TIMEOUT = 15
+RESOURCE_TIMEOUT_S = 15                  # 拉一张图：整体 15 秒
+RESOURCE_BYTES_MAX = 20 * 1024 * 1024    # 拉一张图：最多 20 MB
+TIMEOUT = -2                             # 本地错误码：超时
+TOO_LARGE = -3                           # 本地错误码：超过大小上限
+NO_SCOPE = {99991672, 99991679}          # 应用 / 用户身份没开所需权限（msg 里会列出要哪个 scope）
 
 
 class LarkError(Exception):
@@ -45,12 +52,88 @@ def _urllib_http(method, url, headers, body):
         raise LarkError(-1, "invalid json response") from None
 
 
+def _error_from(raw: bytes, status) -> LarkError:
+    """Lark 的错误应答（JSON 带 code / msg）→ LarkError；不是 JSON ⇒ http <状态码>。"""
+    try:
+        r = json.loads(raw)
+    except ValueError:
+        r = None
+    if isinstance(r, dict) and r.get("code") not in (None, 0):
+        return LarkError(int(r["code"]), str(r.get("msg", "")))
+    return LarkError(-1, f"http {status}")
+
+
+def _urllib_download(url, headers, timeout_s, max_bytes):
+    """GET 二进制 → (bytes, content_type)。
+
+    整体 timeout_s 秒：真正的请求放在后台线程里，调用方最多等 timeout_s（一次 read 卡住也不会多等）；
+    超过 max_bytes 立刻停（先看 Content-Length，再边读边数）。Lark 的错误（4xx，或 200 但回 JSON）→ LarkError。
+    """
+    deadline = time.monotonic() + timeout_s
+
+    def fetch():
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as r:
+                ctype = r.headers.get("Content-Type") or ""
+                length = (r.headers.get("Content-Length") or "").strip()
+                if length.isdigit() and int(length) > max_bytes:
+                    raise LarkError(TOO_LARGE, f"over {max_bytes} bytes")
+                chunks, total = [], 0
+                while True:
+                    if time.monotonic() > deadline:
+                        raise LarkError(TIMEOUT, f"timed out after {timeout_s}s")
+                    chunk = r.read(64 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise LarkError(TOO_LARGE, f"over {max_bytes} bytes")
+                    chunks.append(chunk)
+        except urllib.error.HTTPError as e:          # 没权限之类：4xx + JSON
+            try:
+                raw = e.read(64 * 1024)
+            except OSError:
+                raw = b""
+            raise _error_from(raw, e.code) from None
+        except (TimeoutError, socket.timeout):
+            raise LarkError(TIMEOUT, f"timed out after {timeout_s}s") from None
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, (TimeoutError, socket.timeout)):
+                raise LarkError(TIMEOUT, f"timed out after {timeout_s}s") from None
+            raise LarkError(-1, str(e.reason)) from None
+        except OSError as e:
+            raise LarkError(-1, str(e)) from None
+        data = b"".join(chunks)
+        if "json" in ctype.lower():                   # 200 但回 JSON：也是错误
+            raise _error_from(data, 200)
+        return data, ctype
+
+    box = {}
+
+    def run():
+        try:
+            box["ok"] = fetch()
+        except BaseException as e:  # noqa: BLE001  —— 原样交回调用方
+            box["err"] = e
+
+    t = threading.Thread(target=run, name="lark-download", daemon=True)
+    t.start()
+    t.join(max(0.0, deadline - time.monotonic()))
+    if t.is_alive():                                  # 线程自己会在下一次 read 超时 / 过了 deadline 时退出
+        raise LarkError(TIMEOUT, f"timed out after {timeout_s}s")
+    if "err" in box:
+        raise box["err"]
+    return box["ok"]
+
+
 class Lark:
-    def __init__(self, app_id: str, app_secret: str, base: str = BASE, http=None):
+    def __init__(self, app_id: str, app_secret: str, base: str = BASE, http=None, download=None):
         self._id = app_id
         self._secret = app_secret
         self._base = base.rstrip("/")
         self._http = http or _urllib_http
+        self._download = download or _urllib_download
         self._tok = None
         self._tok_until = 0.0
 
@@ -103,6 +186,23 @@ class Lark:
 
     def reply_text(self, message_id: str, text: str) -> str:
         return self._reply(message_id, "text", {"text": text})
+
+    def message_image(self, message_id: str, image_key: str, timeout_s=None, max_bytes=None) -> tuple:
+        """拉用户发来的一张图（获取消息中的资源文件，type=image）→ (bytes, content_type)。
+        默认整体 15 秒、最多 20 MB。要应用开着 im:resource（读资源）权限；没开 ⇒ LarkError，code 在 NO_SCOPE 里。"""
+        timeout_s = RESOURCE_TIMEOUT_S if timeout_s is None else timeout_s
+        max_bytes = RESOURCE_BYTES_MAX if max_bytes is None else max_bytes
+        url = (f"{self._base}/open-apis/im/v1/messages/{quote(str(message_id), safe='')}"
+               f"/resources/{quote(str(image_key), safe='')}?type=image")
+        for attempt in (0, 1):
+            try:
+                return self._download(url, {"Authorization": "Bearer " + self.token()}, timeout_s, max_bytes)
+            except LarkError as e:
+                if e.code in _EXPIRED and attempt == 0:
+                    self._tok = None                 # token 过期 / 失效：清缓存重拿一次
+                    continue
+                raise
+        raise AssertionError("unreachable")
 
     def merged_items(self, message_id: str) -> list:
         d = self.call("GET", f"/open-apis/im/v1/messages/{message_id}")

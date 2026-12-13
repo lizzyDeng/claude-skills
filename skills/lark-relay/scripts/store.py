@@ -7,6 +7,7 @@
   listener.json   listener 心跳 {"heartbeat", "last_create_time"}
   consumer.json   feed --follow 的消费心跳（listener 据此判断总管在不在线）
   dispatcher.json 总管 session：{"name": ListAgents 里的名字, "terminal": 它的 hc 终端或 null}
+  media/          用户发来的图（listener 下载，<message_id>[-<n>].<扩展名>）；总管回报用的截图 / 长文也放这里
 
 目录 700，文件 600。
 """

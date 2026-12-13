@@ -86,3 +86,27 @@ def test_normalize_listed_same_keys():
     assert b["chat_type"] == "p2p"
     assert (a["kind"], a["text"], a["sender_open_id"], a["parent_id"]) == \
         (b["kind"], b["text"], b["sender_open_id"], b["parent_id"])
+
+
+# ---- 图片：image_key 跟着消息走，listener 拿它下载 ----
+
+def test_image_keys_from_image_and_post():
+    assert parse.image_keys("image", json.dumps({"image_key": "img_v3_a"})) == ["img_v3_a"]
+    post = json.dumps({"zh_cn": {"title": "", "content": [
+        [{"tag": "text", "text": "看这两张 "}, {"tag": "img", "image_key": "img_1"}],
+        [{"tag": "img", "image_key": "img_2"}]]}})
+    assert parse.image_keys("post", post) == ["img_1", "img_2"]
+    assert parse.image_keys("text", json.dumps({"text": "img_1"})) == []
+    assert parse.image_keys("image", "{not json") == [] and parse.image_keys("image", "{}") == []
+    assert parse.image_keys("post", json.dumps({"content": "oops"})) == []
+
+
+def test_normalize_carries_image_keys_only_when_there_are_images():
+    ev = {**EVENT, "message": {**EVENT["message"], "message_type": "image",
+                               "content": json.dumps({"image_key": "img_v3_a"})}}
+    m = parse.normalize(ev)
+    assert set(m) == KEYS | {"image_keys"}
+    assert (m["kind"], m["text"], m["image_keys"]) == ("image", "[图片]", ["img_v3_a"])
+    listed = {**LISTED, "msg_type": "image", "body": {"content": json.dumps({"image_key": "img_v3_a"})}}
+    assert parse.normalize_listed(listed)["image_keys"] == ["img_v3_a"]          # 补齐来的也能下载
+    assert "image_keys" not in parse.normalize(EVENT)                             # 没图的消息形状不变

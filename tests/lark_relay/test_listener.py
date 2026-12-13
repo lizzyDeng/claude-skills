@@ -9,7 +9,9 @@ OFFLINE = "已存下，总管不在线，回来后处理"
 
 
 class FakeApi:
-    def __init__(self, merged=None, names=None, merged_error=False, listed=None, list_error=False):
+    def __init__(self, merged=None, names=None, merged_error=False, listed=None, list_error=False, images=None):
+        self.images = images or {}                       # image_key → (bytes, content_type) 或要抛的异常
+        self.image_calls = []
         self.replies = []
         self.merged = merged or []
         self.names = names or {}
@@ -33,6 +35,13 @@ class FakeApi:
 
     def user_names(self, ids):
         return {i: n for i, n in self.names.items() if i in ids}
+
+    def message_image(self, message_id, key):
+        self.image_calls.append((message_id, key))
+        r = self.images.get(key, (b"\x89PNG\r\n\x1a\nfake", "image/png"))
+        if isinstance(r, BaseException):
+            raise r
+        return r
 
     def list_chat_messages(self, chat_id, start_ms):
         self.list_calls.append((chat_id, start_ms))
@@ -273,3 +282,171 @@ def test_reping_due():
     assert listener.reping_due(pending=2, last_ping=None, now=1000.0)      # listener 刚重启、还有没处理的
     assert not listener.reping_due(pending=2, last_ping=1000.0 - 299, now=1000.0)
     assert listener.reping_due(pending=2, last_ping=1000.0 - 300, now=1000.0)   # 5 分钟还没 ack：再叫一次
+
+
+# ---- 图片：存下这条之前拉到 <home>/media/，路径写进 feed 那一行；拉不到就写原因，消息照存 ----
+
+import io  # noqa: E402
+import json  # noqa: E402
+import os  # noqa: E402
+import urllib.error  # noqa: E402
+import urllib.request  # noqa: E402
+
+import parse  # noqa: E402
+import relay  # noqa: E402
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"p" * 64
+TOKEN = "tok-never-logged-123"
+
+
+def image_event(mid="om_img1", msg_type="image", content=None):
+    """合成的 im.message.receive_v1 event：机主私聊发来一张图。"""
+    return {"sender": {"sender_id": {"open_id": "ou_owner"}, "sender_type": "user"},
+            "message": {"message_id": mid, "chat_id": "oc_p", "chat_type": "p2p", "message_type": msg_type,
+                        "create_time": "1700000000000",
+                        "content": content or json.dumps({"image_key": "img_v3_a"})}}
+
+
+class Resp:
+    def __init__(self, data, ctype):
+        self.headers = {"Content-Type": ctype, "Content-Length": str(len(data))}
+        self._buf = io.BytesIO(data)
+
+    def read(self, n=-1):
+        return self._buf.read(n)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+@pytest.fixture
+def real_api(monkeypatch):
+    """真的 lark_api.Lark：token 走假 http，下载走假 urlopen（按顺序取 queue 里的应答 / 异常）。"""
+    queue = []
+
+    def fake_urlopen(req, timeout=None):
+        assert "/resources/" in req.full_url and req.full_url.endswith("?type=image")
+        r = queue.pop(0)
+        if isinstance(r, BaseException):
+            raise r
+        return r
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    api = lark_api.Lark("cli_x", "sec", http=lambda *a: {"code": 0, "tenant_access_token": TOKEN, "expire": 7200})
+    api.queue = queue
+    return api
+
+
+def media():
+    return store.home() / "media"
+
+
+def feed_lines(capsys):
+    capsys.readouterr()
+    assert relay.main(["feed"]) == 0
+    return [json.loads(l) for l in capsys.readouterr().out.splitlines()]
+
+
+def test_image_downloaded_and_path_on_feed_line(owner, online, real_api, capsys):
+    real_api.queue.append(Resp(PNG, "image/png"))
+    assert not media().exists()
+    assert listener.handle(parse.normalize(image_event()), real_api) == "stored"
+    path = media() / "om_img1.png"
+    assert path.read_bytes() == PNG
+    assert oct(path.stat().st_mode & 0o777) == "0o600"
+    [line] = feed_lines(capsys)
+    assert line["text"] == f"[图片 {path}]" and line["images"] == [str(path)]
+    assert line["msg_type"] == "image" and "image_keys" not in line
+    assert TOKEN not in (store.home() / "logs" / "listener.log").read_text()
+
+
+def test_image_permission_error_keeps_message_with_reason(owner, online, real_api, capsys):
+    body = {"code": 99991672, "msg": "Access denied. One of the following scopes is required: [im:resource]"}
+    real_api.queue.append(urllib.error.HTTPError("https://x", 400, "Bad Request", {},
+                                                 io.BytesIO(json.dumps(body).encode())))
+    assert listener.handle(parse.normalize(image_event()), real_api) == "stored"
+    [line] = feed_lines(capsys)
+    assert line["text"] == "[图片，下载失败：无权限 im:resource]" and line["images"] == []
+    assert not list(media().glob("om_img1*"))
+    log = (store.home() / "logs" / "listener.log").read_text()
+    assert '"image_failed"' in log and "99991672" in log
+
+
+def test_image_timeout_keeps_message_with_reason(owner, online, real_api, capsys):
+    real_api.queue.append(TimeoutError("timed out"))
+    assert listener.handle(parse.normalize(image_event()), real_api) == "stored"
+    [line] = feed_lines(capsys)
+    assert line["text"] == "[图片，下载失败：超时 15 秒]" and line["images"] == []
+
+
+def test_post_images_fill_each_placeholder(owner, online):
+    content = json.dumps({"title": "", "content": [
+        [{"tag": "text", "text": "看这两张 "}, {"tag": "img", "image_key": "img_1"}],
+        [{"tag": "img", "image_key": "img_2"}]]})
+    api = FakeApi(images={"img_1": (b"\xff\xd8\xffjpeg", "image/jpeg"),
+                          "img_2": lark_api.LarkError(99991672, "scope required")})
+    assert listener.handle(parse.normalize(image_event("om_p", "post", content)), api) == "stored"
+    [e] = store.read_inbox()
+    p1 = media() / "om_p-1.jpg"
+    assert e["text"] == f"看这两张 [图片 {p1}]\n[图片，下载失败：无权限 im:resource]"
+    assert e["images"] == [str(p1)] and p1.exists()
+
+
+def test_literal_placeholder_text_does_not_misplace_paths():
+    assert listener._fill_images("我打了[图片]几个字\n[图片]", ["A"]) == "我打了[图片]几个字\n[图片]\nA"
+    assert listener._fill_images("[图片]", ["A"]) == "A"
+
+
+def test_backfill_does_not_redownload_images(owner, online):
+    api = FakeApi()
+    msg = parse.normalize(image_event())
+    listener.handle(msg, api)
+    api.listed = [parse.normalize(image_event())]
+    listener.backfill(api, now_ms=NOW_MS)
+    assert len(api.image_calls) == 1                                    # 补齐每 5 分钟一次：去重之后才拉
+
+
+def test_image_filename_built_from_message_id_only(owner, online):
+    api = FakeApi(images={"img_v3_a": (b"RIFF\x00\x00\x00\x00WEBPdata", "image/webp")})
+    listener.handle(parse.normalize(image_event("om_../../evil")), api)
+    [e] = store.read_inbox()
+    [p] = e["images"]
+    assert os.path.dirname(p) == str(media()) and os.path.basename(p) == "om_______evil.webp"
+
+
+def test_image_ext_from_content_type_then_magic():
+    assert listener.image_ext("image/jpeg; charset=binary", b"") == ".jpg"
+    assert listener.image_ext("application/octet-stream", PNG) == ".png"
+    assert listener.image_ext("application/octet-stream", b"\xff\xd8\xff..") == ".jpg"
+    assert listener.image_ext("", b"GIF89a..") == ".gif"
+    assert listener.image_ext("", b"????") == ".bin"
+
+
+@pytest.mark.parametrize("err,reason", [
+    (RuntimeError("boom"), "RuntimeError"),
+    (lark_api.LarkError(lark_api.TOO_LARGE, "big"), "超过 20 MB"),
+    (lark_api.LarkError(-1, "dns"), "网络错误"),
+    (lark_api.LarkError(234003, "file not in msg"), "lark 234003"),
+])
+def test_any_download_failure_still_stores_message(owner, online, err, reason):
+    api = FakeApi(images={"img_v3_a": err})
+    assert listener.handle(parse.normalize(image_event()), api) == "stored"
+    [e] = store.read_inbox()
+    assert e["text"] == f"[图片，下载失败：{reason}]" and e["images"] == []
+
+
+def test_media_path_unusable_still_stores_message(owner, online):
+    store.home()
+    media().write_text("not a dir")                                     # 磁盘这边出错也不丢消息
+    assert listener.handle(parse.normalize(image_event()), FakeApi()) == "stored"
+    [e] = store.read_inbox()
+    assert e["text"].startswith("[图片，下载失败：") and e["images"] == []
+
+
+def test_attach_images_crash_still_stores_message(owner, online, monkeypatch):
+    monkeypatch.setattr(listener, "_attach_images", lambda msg, api: 1 / 0)
+    assert listener.handle(parse.normalize(image_event()), FakeApi()) == "stored"
+    [e] = store.read_inbox()
+    assert e["text"] == "[图片，下载失败：ZeroDivisionError]" and "image_keys" not in e

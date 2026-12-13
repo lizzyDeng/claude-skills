@@ -33,6 +33,7 @@ description: Lark 中转总管：用户在 Lark 把消息转给机器人，本 s
 收到「【lark-relay】有新消息：…」（listener 用 hc 打进来的，可能包在 `<hc>` 标签里）⇒ 跑 `relay feed`（不带 `--follow`），每行一条，照下面处理。这句话只是叫醒，里面没有用户的话；feed 里没有新的就什么都不说。
 
 字段：`id`（内部编号，**永远不写进发给用户的文字**）、`text`、`items`（合并转发的子消息 `[{sender, text}]`）、`msg_type`、`followup_of`。
+用户发来的图（图片消息、富文本里的图）listener 已经下载到 `<home>/media/<message_id>[-<第几张>].<扩展名>`：`text` 里那张图写成「[图片 <绝对路径>]」，路径另列在 `images`（数组）。要看图就用 Read 打开那个路径；投递时路径跟着 `<text>` 过去，目标 session 也能直接打开。拉不到 ⇒ `text` 写「[图片，下载失败：原因]」、`images` 为空；原因是「无权限 im:resource」⇒ 告诉用户去开发者后台给这个机器人开 `im:resource`。
 
 1. **有 `followup_of`** ⇒ 追问同一件事。`relay task get <id>`（追问的 id 会自动落到根任务上：返回里 `id` 是根、`entry` 是原问题、`task` 有标题和目标）。
    - 任务还是 `queued`、你之前问过「该交给谁」⇒ 这条是用户的回答：照回答定目标，把 **`entry` 里的原问题**（不是这条回答）按第 3 节投递，分法写进 `routes.md`。
@@ -111,7 +112,7 @@ description: Lark 中转总管：用户在 Lark 把消息转给机器人，本 s
 
 一个机器人 = 一个 home = 一个 listener = 一个总管。home 目录名必须是 `lark-relay-<名字>`，listener 才会用自己的 launchd 名字（`com.lark-relay-<名字>.listener`），不顶掉默认那个。
 
-1. 用户在 Lark 开发者后台建一个新的自建应用，开机器人、长连接收 `im.message.receive_v1`，权限同第一个机器人，发布。
+1. 用户在 Lark 开发者后台建一个新的自建应用，开机器人、长连接收 `im.message.receive_v1`，权限同第一个机器人（收图要 `im:resource`，发图要 `im:resource:upload`），发布。
 2. `mkdir -m 700 <home>`，`ln -s ~/.config/lark-relay/venv <home>/venv`，`<home>/credentials.env`（600）写 `LARK_APP_ID=` / `LARK_APP_SECRET=`：凭证由用户自己填，不经过对话。
 3. 让这个机器人的 session 都带上这个 home：在项目的 `.claude/settings.local.json` 里加 `"env": {"LARK_RELAY_HOME": "<home>"}`，之后新开的 session 才生效。
 4. `<home>/routes.md` 只写这个机器人管的项目；同一个项目别同时写进两个 home 的 routes。
