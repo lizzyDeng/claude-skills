@@ -7,6 +7,8 @@
   ack <R>...                      处理完
   link <R> <根>                   用户没点回复、直接发新消息回答时，把这条认作那件事的追问
   reply <R> --kind K --title T --line L...   引用那条消息回复机主
+                                  群里的事：机主 @ 的，dispatch / result 回在群里；ask / stuck 和别人 @ 的，一律私聊机主
+  groups on|off|show              收不收群里 @ 机器人的消息（默认关）；开着才会读群
   task set|get|list               R → 目标 session / 状态
   dispatcher set|get              总管 session 的名字；--terminal = 它的 hc 终端（在 Herdr 里时，listener 用 hc send 叫醒它）
   listener install|uninstall|logs launchd 常驻
@@ -39,6 +41,7 @@ IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp"}
 IMAGE_BYTES_MAX = 10 * 1024 * 1024     # Lark 上传图片上限
 # 内部编号不许出现在发给用户的文字里。不用 \b：中文字符也算 \w，「给R12」会漏掉
 INTERNAL_ID = re.compile(r"(?<![A-Za-z0-9])R\d+(?![A-Za-z0-9])")
+PRIVATE_LINES = ("处理方", "要你定", "交给")     # 这几种行有内部分工，不发到群里
 LABEL = "com.lark-relay.listener"
 
 
@@ -95,6 +98,11 @@ def _entry(rid: str) -> dict:
     return e
 
 
+def _to_group(e: dict, kind: str) -> bool:
+    """用户 12-23 选 B：他在群里 @ 机器人，结果直接回在群里。要他拿主意的、别人 @ 的，私聊他。"""
+    return store.in_group(e) and store.from_owner(e) and kind in ("dispatch", "result")
+
+
 # ---- 子命令 ----
 
 def cmd_bind(a) -> None:
@@ -123,6 +131,7 @@ def cmd_status(a) -> None:
          "feed": {"alive": feed_age is not None and feed_age <= FEED_STALE_S,
                   "age_s": None if feed_age is None else round(feed_age, 1)},
          "owner_bound": bool(store.read_json(store.OWNER, {}).get("open_id")),
+         "groups": store.groups_since() is not None,
          "pending": len(store.pending()),
          "tasks": counts})
 
@@ -178,6 +187,11 @@ def cmd_reply(a) -> None:
     for s in [title, *lines]:
         if INTERNAL_ID.search(s):
             raise Fail(f"internal id must not reach the user: {INTERNAL_ID.search(s).group(0)}")
+    e = _entry(a.rid)
+    to_group = _to_group(e, a.kind)
+    for l in lines if to_group else ():
+        if l.strip().startswith(PRIVATE_LINES):
+            raise Fail(f"这条会回在群里，所有人都看得到，去掉这一行（要用户定的另发 --kind ask，会私聊他）：{l}")
     images = a.image or []
     if len(images) > IMAGES_MAX:
         raise Fail(f"at most {IMAGES_MAX} images, got {len(images)}")
@@ -201,16 +215,25 @@ def cmd_reply(a) -> None:
             raise Fail(f"forward file over {FORWARD_FILE_MAX} chars, got {len(forward)}")
         if INTERNAL_ID.search(forward):
             raise Fail(f"internal id must not reach the user: {INTERNAL_ID.search(forward).group(0)}")
-    e = _entry(a.rid)
     api = make_api()
+    private = None
+    if store.in_group(e) and not to_group:
+        private = store.read_json(store.OWNER, {}).get("chat_id")
+        if not private:
+            raise Fail("owner not bound: no private chat to send to")
     root = store.root_of(e["id"])
     try:
         keys = [api.upload_image(str(Path(p).expanduser())) for p in images]
-        sent = api.reply_post(e["message_id"], f"{PREFIX[a.kind]} {title}", lines, image_keys=keys)
+        head = f"{PREFIX[a.kind]} {title}"
+        sent = (api.send_post(private, head, lines, image_keys=keys) if private
+                else api.reply_post(e["message_id"], head, lines, image_keys=keys))
         store.add_bot_msg(root, sent)                    # 记在根任务上：回复它也算追问这件事
         result = {"ok": True, "sent": sent}
+        if store.in_group(e):
+            result["where"] = "group" if to_group else "private"
         if forward:
-            result["forward_sent"] = api.reply_text(e["message_id"], forward)
+            result["forward_sent"] = (api.send_text(private, forward) if private
+                                      else api.reply_text(e["message_id"], forward))
             store.add_bot_msg(root, result["forward_sent"])
     except lark_api.LarkError as err:
         raise Fail(str(err))
@@ -233,8 +256,11 @@ def cmd_task(a) -> None:
             raise Fail(f"no task {root}")
         inbox = store.read_inbox()
         chain = [e for e in inbox if store.root_of(e["id"]) == root]
+        asked = [e for e in chain if store.in_group(e) and store.from_owner(e)]
+        # 机主在群里 @ 起的事：中途私聊答过一句，结果还是回到群里
+        latest = asked[-1] if asked and store.in_group(chain[0]) else chain[-1]
         return out({"ok": True, "id": root, "task": t, "entry": chain[0],
-                    "latest": chain[-1]["id"]})           # entry = 原问题（重启后也拿得到）；latest = 回复挂在最近那条上
+                    "latest": latest["id"]})           # entry = 原问题（重启后也拿得到）；latest = 回复挂在最近那条上
     tasks = store.list_tasks()
     if a.open:
         # 只算真正在办的：直接答完的那种只记了 bot_msgs、没有 status，不算
@@ -248,6 +274,14 @@ def cmd_link(a) -> None:
     except ValueError as e:
         raise Fail(str(e))
     out({"ok": True, "id": a.rid, "root": root})
+
+
+def cmd_groups(a) -> None:
+    if a.op == "on" and store.groups_since() is None:
+        store.write_json(store.GROUPS, {"enabled_at": int(time.time() * 1000)})      # 补齐不往打开之前看
+    if a.op == "off":
+        store.write_json(store.GROUPS, {})
+    out({"ok": True, "groups": store.groups_since() is not None, "enabled_at": store.groups_since()})
 
 
 def cmd_dispatcher(a) -> None:
@@ -354,11 +388,13 @@ def main(argv=None) -> int:
     ds.add_argument("name")
     ds.add_argument("--terminal", help="总管的 hc 终端（$HC_TERMINAL_ID）；不带就清掉")
     dsub.add_parser("get")
+    g = sub.add_parser("groups")
+    g.add_argument("op", choices=("on", "off", "show"))
     li = sub.add_parser("listener")
     li.add_argument("op", choices=("install", "uninstall", "logs"))
     a = ap.parse_args(argv)
     handlers = {"bind": cmd_bind, "status": cmd_status, "feed": cmd_feed, "ack": cmd_ack, "reply": cmd_reply,
-                "task": cmd_task, "dispatcher": cmd_dispatcher, "link": cmd_link, "listener": cmd_listener}
+                "task": cmd_task, "dispatcher": cmd_dispatcher, "link": cmd_link, "groups": cmd_groups, "listener": cmd_listener}
     try:
         handlers[a.cmd](a)
     except Fail as e:

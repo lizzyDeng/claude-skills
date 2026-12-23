@@ -15,6 +15,10 @@
   launchd 的进程在 Mac 睡眠时是挂起不是重启，SDK 自己重连不会补，所以不能只在启动时补。
 - 看门狗：心跳只在长连接真的连着时写；断开超过 5 分钟就退出，让 launchd 重启（重启也会补齐）。
 
+- 群（relay groups on 之后才收，默认关）：只收 @ 机器人的，谁 @ 都收，from_owner 标明是不是机主；被 @ 时才去读
+  前面 20 条和它引用的那条，写进 context / quoted。没 @ 的不存、不记日志。别人 @ 的不在群里回话。
+  启动、重连后按群补齐漏掉的 @（为此会扫一遍断线期间的群消息，只留 @ 机器人的）。
+
 日志只写 message_id / kind / 结果，不写正文、token、secret。lark-oapi 只在 run_ws 里 import。
 """
 import json
@@ -49,6 +53,8 @@ IMAGES_PER_MSG_MAX = 9      # 一条消息最多拉几张（每张最多等 15 �
 _IMAGE_EXT = {"image/png": ".png", "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/pjpeg": ".jpg",
               "image/gif": ".gif", "image/webp": ".webp", "image/bmp": ".bmp", "image/heic": ".heic",
               "image/heif": ".heif", "image/tiff": ".tiff"}
+CONTEXT_N = 20            # 群里被 @ 时带上之前几条
+CONTEXT_CHARS = 500       # 前文每条最多几个字
 OFFLINE_TEXT = "已存下，总管不在线，回来后处理"
 BIND_TEXT = "收到绑定请求，请在终端运行 relay.py bind --confirm"
 
@@ -268,7 +274,128 @@ def _outcome(msg: dict, result: str) -> str:
     return result
 
 
+# ---- 群 ----
+
+_bot = {}                              # 机器人自己的 open_id，拿到一次就够
+_group_backfill = threading.Event()    # 要不要按群补齐：启动、重连、上次因网络没做完
+_group_backfill.set()
+_group_lock = threading.Lock()
+
+
+def _bot_id(api) -> str:
+    if not _bot.get("id"):
+        _bot["id"] = api.bot_open_id()
+    return _bot["id"]
+
+
+def _group_fail(err: lark_api.LarkError, scope: str) -> str:
+    return f"无权限 {scope}" if err.code in lark_api.NO_SCOPE or err.code == 230027 else f"lark {err.code}"
+
+
+def _clip(s: str) -> str:
+    return s if len(s) <= CONTEXT_CHARS else s[:CONTEXT_CHARS] + "…"
+
+
+def _with_group_info(msg: dict, api, owner_id: str) -> dict:
+    """群名、谁说的、前文、引用的那条。哪样拿不到就写进 group_errors，消息照存。"""
+    chat, errors, names, chat_name, context, quoted = msg.get("chat_id"), [], {}, "", [], None
+
+    def attempt(what, scope, fn, default):
+        try:
+            return fn()
+        except lark_api.LarkError as e:
+            errors.append(f"{what}：{_group_fail(e, scope)}")
+        except Exception as e:  # noqa: BLE001  —— 附加信息拿不到不能让这条消息丢掉
+            errors.append(f"{what}：{type(e).__name__}")
+        log("group_info_failed", message_id=msg.get("message_id"), what=what)
+        return default
+
+    chat_name = attempt("群名", "im:chat:readonly", lambda: api.chat_name(chat), "")
+    names = attempt("人名", "im:chat:readonly", lambda: api.chat_member_names(chat), {})
+
+    def who(m):
+        if m.get("sender_type") != "user":
+            return "机器人"
+        return names.get(m.get("sender_open_id")) or ("机主" if m.get("sender_open_id") == owner_id else "某人")
+
+    before = attempt("前文", "im:message.group_msg", lambda: api.messages_before(
+        chat, msg["message_id"], int(msg.get("create_time") or time.time() * 1000), CONTEXT_N), [])
+    context = [{"sender": who(m), "text": _clip(m.get("text") or "")} for m in before]
+    if msg.get("parent_id"):
+        q = attempt("引用的消息", "im:message.group_msg", lambda: api.get_message(msg["parent_id"]), None)
+        if q:
+            q = _with_images(q, api) if q.get("image_keys") else q      # 「@机器人 看下这张图」：图在引用的那条里
+            quoted = {"sender": who(q), "text": q.get("text") or "", "images": q.get("images") or []}
+    return {**msg, "sender": who(msg), "chat_name": chat_name, "context": context, "quoted": quoted,
+            "group_errors": errors}
+
+
+def _handle_group(msg: dict, api) -> str:
+    owner = store.read_json(store.OWNER, {})
+    if not owner.get("open_id"):
+        return "dropped_not_owner"                        # 群里的话不能用来绑机主
+    if not msg.get("mention_ids"):
+        return "dropped_not_mentioned"                    # 没 @ 机器人的群消息：不存、不记日志
+    try:
+        bot = _bot_id(api)
+    except lark_api.LarkError as e:
+        _group_backfill.set()                             # 这会儿认不出是不是 @ 机器人：等补齐再认
+        log("bot_id_failed", code=e.code)
+        return "dropped_bot_unknown"
+    if bot not in msg["mention_ids"]:
+        return "dropped_not_mentioned"
+    if store.has_message(msg.get("message_id")):
+        return _outcome(msg, "duplicate")
+    mine = msg.get("sender_open_id") == owner["open_id"]
+    msg = {k: v for k, v in msg.items() if k != "mention_ids"}
+    msg = {**_with_group_info(msg, api, owner["open_id"]), "from_owner": mine}
+    if msg.get("image_keys"):
+        msg = _with_images(msg, api)
+    return _store(msg, api, reply_offline=mine)
+
+
+def backfill_groups(api, now_ms=None) -> int:
+    """补齐断线期间群里 @ 机器人的。只在启动、重连后（或上次因网络没做完）跑，不定时扫群。"""
+    since = store.groups_since()
+    if not since or not store.read_json(store.OWNER, {}).get("open_id") or not _group_lock.acquire(blocking=False):
+        return 0
+    try:
+        _group_backfill.clear()
+        now_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        start, n = max(since, now_ms - BACKFILL_WINDOW_MS), 0
+        try:
+            chats = api.list_chats()
+        except lark_api.LarkError as e:
+            chats = []
+            _group_backfill_failed(e)
+        for c in chats:
+            try:
+                listed = api.list_chat_messages(c["chat_id"], start, "group")
+            except lark_api.LarkError as e:
+                _group_backfill_failed(e)
+                continue
+            for m in listed:
+                try:
+                    if handle(m, api) in ("stored", "stored_offline_notified"):
+                        n += 1
+                except Exception as e:  # noqa: BLE001
+                    log("handle_error", message_id=m.get("message_id"), error=type(e).__name__)
+        if n:
+            log("backfill_groups", stored=n)
+        return n
+    finally:
+        _group_lock.release()
+
+
+def _group_backfill_failed(e: lark_api.LarkError) -> None:
+    log("backfill_groups_failed", code=e.code)
+    if e.code in (-1, lark_api.TIMEOUT):
+        _group_backfill.set()                             # 网络问题：下个 5 分钟再试；没权限再试也没用
+
+
 def handle(msg: dict, api) -> str:
+    if store.in_group(msg) and store.groups_since():
+        return _handle_group(msg, api) if msg.get("sender_type") == "user" else "dropped_not_user"
     if msg.get("chat_type") != "p2p" or msg.get("sender_type") != "user":
         return _outcome(msg, "dropped_not_p2p")
     owner = store.read_json(store.OWNER, {})
@@ -284,6 +411,10 @@ def handle(msg: dict, api) -> str:
         msg = _expand_merged(msg, api)
     if msg.get("image_keys"):
         msg = _with_images(msg, api)                      # 去重之后才拉：补齐每 5 分钟看一遍，不能每次重下
+    return _store(msg, api)
+
+
+def _store(msg: dict, api, reply_offline: bool = True) -> str:
     entry = store.append_message(msg)
     if entry is None:
         return _outcome(msg, "duplicate")
@@ -292,6 +423,8 @@ def handle(msg: dict, api) -> str:
         return _outcome(msg, "stored")
     age = store.age(store.CONSUMER)
     if age is None or age > STALE_S:
+        if not reply_offline:                             # 群里别人 @ 的：不在群里说话
+            return _outcome(msg, "stored")
         _reply(api, msg["message_id"], OFFLINE_TEXT)
         return _outcome(msg, "stored_offline_notified")
     return _outcome(msg, "stored")
@@ -351,6 +484,8 @@ def _supervise(api, is_connected) -> None:
             if time.time() - last_backfill >= BACKFILL_EVERY_S:
                 last_backfill = time.time()
                 backfill(api)
+                if _group_backfill.is_set():
+                    backfill_groups(api)
         except Exception as e:  # noqa: BLE001  —— 看门狗自己不能死
             log("supervise_error", error=type(e).__name__)
         time.sleep(HEARTBEAT_S)
@@ -377,6 +512,8 @@ def run_ws(app_id: str, app_secret: str, api) -> None:
     def on_reconnected() -> None:
         log("ws_reconnected")
         threading.Thread(target=backfill, args=(api,), daemon=True).start()
+        _group_backfill.set()                             # 正好撞上另一份在跑也不会漏：下个 5 分钟再补
+        threading.Thread(target=backfill_groups, args=(api,), daemon=True).start()
 
     client.on_reconnecting = on_reconnecting
     client.on_reconnected = on_reconnected
@@ -390,6 +527,8 @@ def main() -> int:
     app_id, secret = store.load_credentials()
     api = lark_api.Lark(app_id, secret)
     backfill(api)
+    backfill_groups(api)
+    _group_backfill.set()                                 # 补齐和连上长连接之间还有几秒空档：5 分钟后再补一次
     run_ws(app_id, secret, api)
     return 0
 

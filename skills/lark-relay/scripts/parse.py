@@ -4,6 +4,7 @@
 - 「获取会话历史消息」接口的一项（msg_type / body.content / sender.id），用于补齐
 
 统一后的键：message_id, chat_id, chat_type, sender_open_id, sender_type, create_time, root_id, parent_id, kind, text
+群消息多一个 mention_ids（@ 了谁的 open_id）：listener 用它认是不是 @ 机器人，认完就去掉，不进 inbox。
 有图（图片消息、富文本里的图）时多一个 image_keys（按出现顺序）：listener 拿它下载，下载完就去掉，不进 inbox。
 """
 import json
@@ -103,11 +104,24 @@ def _with_images(msg: dict, content: str) -> dict:
     return msg
 
 
+def _mention_ids(mentions) -> list:
+    """事件里 id 是 {"open_id": …}，历史消息接口里直接是 open_id。"""
+    ids = [m.get("id") for m in (mentions or []) if isinstance(m, dict)]
+    ids = [i.get("open_id") if isinstance(i, dict) else i for i in ids]
+    return [i for i in ids if isinstance(i, str) and i]
+
+
+def _with_mentions(msg: dict, mentions) -> dict:
+    if msg.get("chat_type") not in (None, "p2p"):
+        msg["mention_ids"] = _mention_ids(mentions)
+    return msg
+
+
 def normalize(event: dict) -> dict:
     m = event.get("message") or {}
     s = event.get("sender") or {}
     kind = m.get("message_type") or ""
-    return _with_images({
+    return _with_mentions(_with_images({
         "message_id": m.get("message_id"),
         "chat_id": m.get("chat_id"),
         "chat_type": m.get("chat_type"),
@@ -118,17 +132,17 @@ def normalize(event: dict) -> dict:
         "parent_id": m.get("parent_id") or None,
         "kind": kind,
         "text": content_text(kind, m.get("content") or "{}", m.get("mentions")),
-    }, m.get("content") or "{}")
+    }, m.get("content") or "{}"), m.get("mentions"))
 
 
-def normalize_listed(item: dict) -> dict:
+def normalize_listed(item: dict, chat_type: str = "p2p") -> dict:
     s = item.get("sender") or {}
     kind = item.get("msg_type") or ""
     content = (item.get("body") or {}).get("content") or "{}"
-    return _with_images({
+    return _with_mentions(_with_images({
         "message_id": item.get("message_id"),
         "chat_id": item.get("chat_id"),
-        "chat_type": "p2p",
+        "chat_type": chat_type,
         "sender_open_id": s.get("id") if s.get("id_type", "open_id") == "open_id" else None,
         "sender_type": s.get("sender_type"),
         "create_time": item.get("create_time"),
@@ -136,4 +150,4 @@ def normalize_listed(item: dict) -> dict:
         "parent_id": item.get("parent_id") or None,
         "kind": kind,
         "text": content_text(kind, content, item.get("mentions")),
-    }, content)
+    }, content), item.get("mentions"))

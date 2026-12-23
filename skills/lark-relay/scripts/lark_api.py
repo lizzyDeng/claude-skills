@@ -127,6 +127,11 @@ def _urllib_download(url, headers, timeout_s, max_bytes):
     return box["ok"]
 
 
+def _post(title: str, lines: list, image_keys=()) -> dict:
+    content = [[{"tag": "text", "text": l}] for l in lines] + [[{"tag": "img", "image_key": k}] for k in image_keys]
+    return {"zh_cn": {"title": title, "content": content}}
+
+
 class Lark:
     def __init__(self, app_id: str, app_secret: str, base: str = BASE, http=None, download=None):
         self._id = app_id
@@ -147,13 +152,13 @@ class Lark:
         self._tok_until = time.time() + int(r.get("expire", 7200)) - 60
         return self._tok
 
-    def call(self, method: str, path: str, body=None, params=None, headers=None) -> dict:
+    def call(self, method: str, path: str, body=None, params=None, headers=None, key="data") -> dict:
         url = self._base + path + ("?" + urlencode(params, doseq=True) if params else "")
         for attempt in (0, 1):
             r = self._http(method, url, {"Authorization": "Bearer " + self.token(), **(headers or {})}, body)
             code = r.get("code")
             if code == 0:
-                return r.get("data") or {}
+                return r.get(key) or {}
             if code in _EXPIRED and attempt == 0:
                 self._tok = None                     # token 过期 / 失效：清缓存重拿一次
                 continue
@@ -166,8 +171,20 @@ class Lark:
         return d.get("message_id", "")
 
     def reply_post(self, message_id: str, title: str, lines: list, image_keys=()) -> str:
-        content = [[{"tag": "text", "text": l}] for l in lines] + [[{"tag": "img", "image_key": k}] for k in image_keys]
-        return self._reply(message_id, "post", {"zh_cn": {"title": title, "content": content}})
+        return self._reply(message_id, "post", _post(title, lines, image_keys))
+
+    def _send(self, chat_id: str, msg_type: str, content: dict) -> str:
+        d = self.call("POST", "/open-apis/im/v1/messages",
+                      {"receive_id": chat_id, "msg_type": msg_type, "content": json.dumps(content, ensure_ascii=False)},
+                      params={"receive_id_type": "chat_id"})
+        return d.get("message_id", "")
+
+    def send_post(self, chat_id: str, title: str, lines: list, image_keys=()) -> str:
+        """不引用任何消息，直接发到一个会话（群里的事私聊问机主时用）。"""
+        return self._send(chat_id, "post", _post(title, lines, image_keys))
+
+    def send_text(self, chat_id: str, text: str) -> str:
+        return self._send(chat_id, "text", {"text": text})
 
     def upload_image(self, path: str) -> str:
         """上传一张图（image_type=message），返回 image_key。要应用开了 im:resource 权限。"""
@@ -225,14 +242,59 @@ class Lark:
             return {}                                 # 通讯录权限可能没开：名字拿不到就算了
         return {u["open_id"]: u["name"] for u in d.get("items") or [] if u.get("open_id") and u.get("name")}
 
-    def list_chat_messages(self, chat_id: str, start_ms: int) -> list:
+    # ---- 群（要 im:chat:readonly 和 im:message.group_msg）----
+
+    def bot_open_id(self) -> str:
+        v = self.call("GET", "/open-apis/bot/v3/info", key="bot").get("open_id")     # 这个接口的结果不在 data 里
+        if not v:
+            raise LarkError(-1, "bot info returned no open_id")
+        return v
+
+    def list_chats(self) -> list:
+        """机器人在的群 → [{"chat_id", "name"}]。"""
+        return [{"chat_id": c["chat_id"], "name": c.get("name") or ""}
+                for c in self._pages("/open-apis/im/v1/chats", {"page_size": "100"}) if c.get("chat_id")]
+
+    def chat_name(self, chat_id: str) -> str:
+        return self.call("GET", f"/open-apis/im/v1/chats/{quote(str(chat_id), safe='')}").get("name") or ""
+
+    def chat_member_names(self, chat_id: str) -> dict:
+        path = f"/open-apis/im/v1/chats/{quote(str(chat_id), safe='')}/members"
+        return {m["member_id"]: m["name"] for m in self._pages(path, {"member_id_type": "open_id", "page_size": "100"})
+                if m.get("member_id") and m.get("name")}
+
+    def _pages(self, path: str, params: dict) -> list:
+        out = []
+        while True:
+            d = self.call("GET", path, params=params)
+            out += d.get("items") or []
+            if not d.get("has_more") or not d.get("page_token"):
+                return out
+            params = {**params, "page_token": d["page_token"]}
+
+    def messages_before(self, chat_id: str, message_id: str, create_ms: int, n: int) -> list:
+        """群里这条之前最近 n 条，旧的在前。"""
+        d = self.call("GET", "/open-apis/im/v1/messages", params={
+            "container_id_type": "chat", "container_id": chat_id, "end_time": str(int(create_ms) // 1000 + 1),
+            "sort_type": "ByCreateTimeDesc", "page_size": str(min(50, n + 10))})      # 多拿几条：同一秒里可能有更晚的
+        ms = [parse.normalize_listed(it, "group") for it in d.get("items") or []
+              if not it.get("deleted") and it.get("msg_type") != "system"]
+        ms = [m for m in ms if m["message_id"] != message_id and int(m.get("create_time") or 0) <= int(create_ms)]
+        return ms[:n][::-1]
+
+    def get_message(self, message_id: str):
+        d = self.call("GET", f"/open-apis/im/v1/messages/{quote(str(message_id), safe='')}")
+        it = next((i for i in d.get("items") or [] if i.get("message_id") == message_id), None)
+        return parse.normalize_listed(it, "group") if it else None
+
+    def list_chat_messages(self, chat_id: str, start_ms: int, chat_type: str = "p2p") -> list:
         params = {"container_id_type": "chat", "container_id": chat_id, "start_time": str(int(start_ms) // 1000),
                   "sort_type": "ByCreateTimeAsc", "page_size": "50"}
         out = []
         while True:
             d = self.call("GET", "/open-apis/im/v1/messages", params=params)
             for it in d.get("items") or []:
-                m = parse.normalize_listed(it)
+                m = parse.normalize_listed(it, chat_type)
                 if not m.get("chat_id"):
                     m["chat_id"] = chat_id
                 out.append(m)

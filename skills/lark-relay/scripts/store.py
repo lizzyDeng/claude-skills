@@ -7,6 +7,7 @@
   listener.json   listener 心跳 {"heartbeat", "last_create_time"}
   consumer.json   feed --follow 的消费心跳（listener 据此判断总管在不在线）
   dispatcher.json 总管 session：{"name": ListAgents 里的名字, "terminal": 它的 hc 终端或 null}
+  groups.json     收群消息的开关 {"enabled_at": 毫秒}；没有这个文件 = 只收私聊（默认）
   media/          用户发来的图（listener 下载，<message_id>[-<n>].<扩展名>）；总管回报用的截图 / 长文也放这里
 
 目录 700，文件 600。
@@ -29,9 +30,11 @@ LISTENER = "listener"
 CONSUMER = "consumer"
 DISPATCHER = "dispatcher.json"
 LINKS = "links.json"      # 总管认定的「这条是那件事的回答」（用户没点回复、直接发新消息时）
+GROUPS = "groups.json"
 CREDENTIALS = "credentials.env"
 _LOCK = ".inbox.lock"
 _STATE_LOCK = ".state.lock"   # tasks.json / <name>.json 的 read-modify-write
+GROUP_TYPES = ("group", "topic_group")
 _RID = re.compile(r"^R(\d+)$")
 
 
@@ -187,6 +190,22 @@ def add_bot_msg(rid: str, message_id: str) -> None:
         _set_task(rid, bot_msgs=msgs)
 
 
+def groups_since():
+    """收群消息从什么时候开的（毫秒）；没开 ⇒ None。"""
+    g = read_json(GROUPS, {})
+    v = g.get("enabled_at") if isinstance(g, dict) else None
+    return int(v) if v else None
+
+
+def in_group(entry: dict) -> bool:
+    return entry.get("chat_type") in GROUP_TYPES
+
+
+def from_owner(entry: dict) -> bool:
+    """私聊只收机主的，没有这个键；群里 @ 机器人的可能是别人。"""
+    return entry.get("from_owner") is not False
+
+
 def has_message(message_id: str) -> bool:
     return any(e.get("message_id") == message_id for e in read_inbox())
 
@@ -240,7 +259,11 @@ def append_message(msg: dict):
         entry = dict(msg)
         entry["id"] = f"R{n}"
         entry["at"] = _now_iso()
-        entry["followup_of"] = find_followup(msg)
+        ref = find_followup(msg)
+        # 别人在群里回复机主的事：只记关系，不并进那件事——不然别人的话会被当成机主的追问
+        entry["followup_of"] = ref if from_owner(msg) else None
+        if ref and not from_owner(msg):
+            entry["related_to"] = ref
         _append_line(home() / INBOX, entry)
         return entry
 
